@@ -18,6 +18,8 @@
 #      spiders spawn;
 #   8. `/gateways list` names the carried gateway and `/gateways open` opens a
 #      second one.
+#   9. a world save is not a world close: the open gateway keeps running (the record
+#      is bound to the world's epoch and cleared only on `world_lifecycle`'s close).
 #
 # SELFTEST=1 inverts step 6's assertion (it expects no reward), so the run MUST
 # end `FAIL:` and exit non-zero - the proof that the assertion can fail.
@@ -38,13 +40,14 @@ set -euo pipefail
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
 PORT=$CLONE/ports/gateways
 # The control binary is shared at the campaign pin; the game is the package build.
-CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-1d63e0a5/horizon-ctl}
+CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-7ec3f5b/horizon-ctl}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
-SOCK=${SOCK:-/tmp/opencode/gateways-e2e.sock}
-LOG=${LOG:-/tmp/opencode/gateways-e2e-transcript.log}
-GAME_LOG=${GAME_LOG:-/tmp/opencode/gateways-e2e.log}
+E2E_TMP=${E2E_TMP:-/tmp/opencode}
+SOCK=${SOCK:-${E2E_TMP:-/tmp/opencode}/gateways-e2e.sock}
+LOG=${LOG:-${E2E_TMP:-/tmp/opencode}/gateways-e2e-transcript.log}
+GAME_LOG=${GAME_LOG:-${E2E_TMP:-/tmp/opencode}/gateways-e2e.log}
 SELFTEST=${SELFTEST:-0}
 WORLD=Gateways
 CONTROL_WORLD=GatewaysControl
@@ -52,10 +55,10 @@ CONTROL_WORLD=GatewaysControl
 PEARL='gateways:gate_pearl[minecraft:custom_data={gateway:"gateways:emerald_grove"}]'
 HAY=minecraft:hay_block
 
-mkdir -p "$(dirname "$LOG")"
+mkdir -p "$E2E_TMP" "$(dirname "$LOG")"
 exec > >(tee "$LOG") 2>&1
 
-SCRATCH=$(mktemp -d /tmp/opencode/gateways-home.XXXXXX)
+SCRATCH=$(mktemp -d "$E2E_TMP/gateways-home.XXXXXX")
 export HORIZON_HOME=$SCRATCH/game
 export HORIZON_LAUNCHER_HOME=$SCRATCH/launcher
 export XDG_DATA_HOME=$SCRATCH/data
@@ -198,7 +201,13 @@ echo "== a gate pearl opens its gateway on the clicked block =="
 # `ctl interact` aims at the block and clicks it (a bare `use-item` after
 # `look-at block` left the crosshair off the block at this pin: `state.target`
 # came back null and nothing was used).
+# The wave's 200-tick setup counts from the moment the gateway opened, which is the tick the
+# click lands in (the interact's own round trip is several ticks, so the counter is read
+# *before* it). Every later wait is measured against this tick, and with a margin: an added
+# step can then never silently move an assertion past the moment it is about.
+open_tick=$(ctl state | jq -r '.ticks')
 ctl interact 0 99 0 up >/dev/null || fail "the pearl click failed"
+echo "  gateway opened at about server tick $open_tick"
 ctl wait 2
 echo "  pearl count after the use: $(pearls) (creative keeps it, as upstream's useOn does)"
 [ "$(pearls)" -eq 2 ] || fail "a creative player's pearl was spent: $(pearls)"
@@ -209,16 +218,28 @@ echo "== control: a second use while the gateway is open opens nothing =="
 second=$(ctl interact 0 99 0 up 2>&1 | tr -d '\n') || true
 echo "  second click: $second"
 
+echo "== control: a world save does not close the open gateway =="
+# The gateway record is now bound to the open of the world it was opened in and is cleared
+# only when that world closes (`world_lifecycle`). A save is not a close, so the gateway must
+# still be running: the wave-1 assertion below would see no zombies if the save dropped it.
+save_reply=$(ctl save 2>&1 | tr -d '\n')
+echo "  save: $save_reply"
+ctl wait 10
+
 echo "== control: the first 200 ticks are wave 1's setup time (no mobs) =="
-ctl wait 188
+elapsed=$(($(ctl state | jq -r '.ticks') - open_tick))
+[ "$elapsed" -lt 180 ] && ctl wait $((180 - elapsed)) >/dev/null
+elapsed=$(($(ctl state | jq -r '.ticks') - open_tick))
 setup_mobs=$(mobs minecraft:zombie)
-echo "  zombies after 192 ticks: $setup_mobs"
+echo "  zombies after $elapsed ticks: $setup_mobs"
 [ "$setup_mobs" -eq 0 ] || fail "a wave spawned before its setup time"
 
 echo "== wave 1: the jar's five zombies, and only one gateway =="
-ctl wait 20
+elapsed=$(($(ctl state | jq -r '.ticks') - open_tick))
+[ "$elapsed" -lt 220 ] && ctl wait $((220 - elapsed)) >/dev/null
+elapsed=$(($(ctl state | jq -r '.ticks') - open_tick))
 zombies=$(mobs minecraft:zombie)
-echo "  zombies after 212 ticks: $zombies"
+echo "  zombies after $elapsed ticks: $zombies"
 [ "$zombies" -eq 5 ] || fail "wave 1 spawned $zombies zombies, expected 5 (ten would mean the second use opened a gateway)"
 
 echo "== control: an unkilled wave never pays =="
@@ -236,8 +257,15 @@ fi
 
 echo "== the five zombies die: wave 1 completes and pays 16 hay blocks =="
 ctl command "kill @e[type=minecraft:zombie]" >/dev/null || fail "cannot kill the wave"
-ctl wait 20
-hay_after=$(hay_total)
+# The wave's reward stacks drip out of the queue (`getDropCount`: three per fourth tick), so
+# the payout is polled for rather than assumed to be complete after a fixed wait. The
+# assertion is still the exact +16.
+hay_after=$hay_before
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    hay_after=$(hay_total)
+    [ "$hay_after" -ge $((hay_before + 16)) ] && break
+done
 echo "  hay after the wave: $hay_before -> $hay_after (floor+bag)"
 if [ "$SELFTEST" = 1 ]; then
     [ "$hay_after" -eq "$hay_before" ] \
@@ -261,12 +289,17 @@ echo "  spiders after the next setup: $spiders"
 
 echo "== the command surface: /gateways list and /gateways open =="
 # The player's chat path: the tree the server registered, then `run_mod_command`.
-list_reply=$(ctl chat "/gateways list" 2>&1 | tr -d '\n')
-echo "  /gateways list -> $list_reply"
-case "$list_reply" in
-    *gateways:emerald_grove*) ;;
-    *) fail "/gateways list did not name the carried gateway: $list_reply" ;;
-esac
+# `ctl chat` runs the player path; the answer is a feedback line, which lands in the
+# player's chat (like `native_feedback`), not in the chat command's own reply.
+ctl chat "/gateways list" >/dev/null
+list_line=""
+for _ in $(seq 1 40); do
+    list_line=$(ctl messages 8 | jq -r '.chat[]?' | grep -m1 -- "gateways:emerald_grove" || true)
+    [ -n "$list_line" ] && break
+    ctl wait 2 >/dev/null
+done
+echo "  /gateways list -> $list_line"
+[ -n "$list_line" ] || fail "/gateways list did not name the carried gateway: $(ctl messages 8 | jq -c '.chat')"
 open_reply=$(ctl chat "/gateways open 0.5 100 6.5 gateways:emerald_grove" 2>&1 | tr -d '\n')
 echo "  /gateways open -> $open_reply"
 case "$open_reply" in
@@ -277,4 +310,4 @@ echo "  zombies after the command's setup: $(mobs minecraft:zombie), spiders: $(
 [ "$(mobs minecraft:zombie)" -eq 5 ] || fail "/gateways open did not open a gateway (zombies: $(mobs minecraft:zombie))"
 [ "$(mobs minecraft:spider)" -eq 5 ] || fail "the first gateway's wave 2 was disturbed"
 
-echo "PASS: a gate pearl opened its gateway, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, and /gateways open opened a second gateway"
+echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, and /gateways open opened a second gateway"

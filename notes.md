@@ -1,6 +1,10 @@
 # Gateways to Eternity — port notes
 
-> **Current state: the SDK package, version 0.2.0 (2026-11-18).** The retired
+> **Current state: the SDK package, version 0.2.2 (2026-12-15), recut at pin
+> `7ec3f5b`.** 0.2.1 was the PR #1266 review fix with its first in-game run; 0.2.2 is
+> the same package re-cut from retired pin `0b14f8a` to `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`
+> with the full in-game scenario re-proven on the new bytes — see
+> **"Recut to 7ec3f5b (2026-12-15) — 0.2.2"** at the end of this file. The retired
 > `.hnmod` container is history; read
 > [`## Migration to the SDK format`](#migration-to-the-sdk-format-2026-11-18-sdk-0b14f8a)
 > at the end of this file for the file map, the helper→hook table, this port's own
@@ -452,3 +456,228 @@ a **first publication**, so its PR says so instead of naming a superseded PR.
 submission.
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-port
+
+## Review fixes (2026-11-18) — 0.2.1
+
+The registry source review of PR **#1266** (`var/review/1266-gateways.md`) has two package items (its
+`kind = "mod"` and missing upstream link are the **orchestrator's** entry fix; this package's own
+manifest is consistent — it carries `[native]` with the exact pins and `api = "0.2"`, so it *is* a
+native mod). The code finding is fixed, and the port's first in-game run (0.2.0 never had one) found
+and fixed three more defects. Rebuilt as **0.2.1**, **35,877 B**, sha256
+`d6bf75a9685be9eb9ebd48be5dba9559a136a505eb4e92fc8310d5cc5e040bd0`.
+
+### The reviewer's finding
+
+**"`src/support.rs:96`: Open gates are process-global and indexed only by dimension name. Their raw
+entity IDs can be resolved against a new world's epoch after switching saves in the same process. The
+gate can resume or teleport or discard an unrelated entity at `src/support.rs:377` and
+`src/support.rs:385`. Bind state and entity handles to the originating world and clear them on world
+close."**
+
+**Fix, both halves:**
+- Every `Live` record carries the **world epoch** it was opened in (`LevelRef::epoch()`, the open of
+  the world the handle belongs to). `open_in(live, world, dimension)` — the only selector the tick and
+  the spacing check use — requires the epoch *and* the dimension, so a gate of another world is never
+  ticked, its tracked ids are never looked up, and `Effect::Move`/`Effect::Failed` (the teleport and the
+  discard) can only reach entities of the world that opened it.
+- `Hooks::world_lifecycle` clears every record on `WorldCloseFinal` / `WorldCloseFailed` /
+  `WorldOpenFailed`, so nothing survives into the next world's epoch even before the second check.
+  A save is not a close, and the e2e now proves a save leaves a running gateway running.
+- **Tests (red first: the field and both helpers did not exist, exit 101; a mutation that drops the
+  epoch check fails the first):** `gates_of_another_world_are_never_ticked` (two worlds, one
+  dimension name, one a world with nothing → only its own gate, and never the dimension alone) and
+  `closing_a_world_drops_its_gates`.
+
+### Port defects the in-game leg found (fixed in 0.2.1)
+
+1. **The carried recipe could never load.** Its ingredients were 1.21.1's `{"tag": …}` / `{"item": …}`
+   objects; 26.3 rejects them (`recipes: invalid ingredient …`) and wants `#minecraft:flowers` /
+   `minecraft:ender_eye`. Converted; **in game** `recipe give @s gateways:emerald_grove` answers
+   `Unknown recipe` on 0.2.0 and unlocks on 0.2.1 (and the control game still says Unknown, so the
+   assertion is about the package).
+2. **Wave rewards spawned nothing.** The 0.2.0 glue built `/summon minecraft:item` with an NBT
+   compound (`{Item: {id, count}, PickupDelay}`) and the engine spawned no item, so every wave paid
+   nothing. The drop is now the typed `LevelRef::spawn_item(host, x, y, z, stack, PICKUP_DELAY)`
+   (`ItemEntity` construction, the documented path). **Test:**
+   `a_reward_drop_lands_at_the_gateways_feet_and_scatters`; **in game** wave 1 pays exactly 16 hay
+   blocks (12 in the bag + 4 on the floor in the probe), and the selftest inverts it.
+3. **`/gateways open <…> <gateway:word>` could never carry a namespaced id** — Brigadier's `word`
+   rejects `:`, so the command answered "Expected whitespace to end one argument" and opened nothing.
+   The usage now declares `<gateway:id>` (vanilla's resource location), `open_arguments` takes the
+   delivered `Id`, and it still accepts a plain `String` so an older tree says the same thing.
+   **Test:** `the_open_arguments_take_a_namespaced_gateway_id` (the usage must contain `<gateway:id>`
+   and an `Id` must resolve). **In game:** `/gateways open 0.5 100 6.5 gateways:emerald_grove` opens a
+   second gateway (five more zombies) while the first keeps its wave.
+
+### Verification of 0.2.1
+
+| Step | Command | Result |
+|---|---|---|
+| tests | `cargo test --offline` | **28 passed**, 0 failed (18 runtime + 10 glue) |
+| lints | `cargo clippy --all-targets --offline -- -D warnings` | exit 0, 0 warnings |
+| format | `cargo fmt --check` | clean |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` ×2 | **35,877 B**, sha256 `d6bf75a9…40bd0`, byte-identical twice |
+| registry check / fits | `cargo horizon-mod check` / `fits … --build nightly` | exit 0 / exit 0 |
+| `runtime.rs` untouched | `sha256sum src/runtime.rs` | `95ba3e97…fca6c` — the 0.2.0 file, byte for byte |
+| in-game | `ports/tools/launcher-game.sh run gateways` | **PASS** + `E2E EXIT:0` (`_shared/evidence/gateways-e2e/e2e-launcher.log`) |
+| control | the same e2e with `GAME=$CONTROL_GAME` | `FAIL: cannot give the gate pearl` + `EXIT:1` (`e2e-control.log`) |
+| selftest | `SELFTEST=1` | `FAIL: SELFTEST: the wave paid 16 hay blocks …` + `EXIT:1` (`e2e-selftest.log`) |
+| log checker | `check-e2e-logs.py gateways-e2e --strict` | `logs=3 ok=3 missing-exit=0 bad-exit=0` |
+
+The e2e's own control leg (a game built without this package) still runs first. The new in-game steps
+are the world-save control (the record survives a save) and the corrected setup-time measurement (the
+200-tick timer is measured from a tick read before the opening click, with a margin: the interact's
+round trip is several ticks, and the fixed 188-tick wait of 0.2.0 assumed it was not).
+
+Skills: superpowers/using-superpowers,systematic-debugging,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices,rust-port
+
+Read at the boot step: `AGENTS.md`, `ARCHITECTURE.md` §0/§5/§8, `var/review/1266-gateways.md`, this
+file, `ports/_shared/launcher-e2e.md`, `ports/_shared/build-slots-usage.md`, and the SDK's generated
+`Hooks`/host sources for `WorldEpoch`, `LevelRef::epoch`, `world_lifecycle`, `spawn_item` and the
+command-argument kinds.
+
+## Recut to 7ec3f5b (2026-12-15) — 0.2.2
+
+Recut-only slice: the frozen 0.2.1 package (35,877 B, sha256
+`d6bf75a9685be9eb9ebd48be5dba9559a136a505eb4e92fc8310d5cc5e040bd0`, pin
+`0b14f8acfd97fa2c750e42795249dcc981178ca4`) re-cut at campaign pin Horizon
+`7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, launcher 0.2.109, as **0.2.2**,
+**35,930 B**, sha256
+`5cf821a687319500328e0aca2bf240e1e472abe9e7bcd4554c75b1fbbc262cc0`, built twice
+byte-identical (forwarded). Registry main verified via the GitLab API at the
+gate: entry `gateways`, kind `native-mod`, owners `["AdLf0208"]`, versions
+listed: only 0.2.1 — so 0.2.2 was unused and this is an Update route for the
+publisher (nothing published here). Licence MIT, rank 0, unchanged.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+### Repin audit (first, logged in `../_shared/evidence/gateways-recut7ec3f5b/repin-audit.log`)
+
+Crossing `0b14f8a` to `11cd443` (not built) to `7ec3f5b`. Every one of the 239
+`uses.json` entries of the frozen package is PRESENT in the `7ec3f5b`
+`surface.json` with an identical surface hash (239 same, 0 diff), and the
+old-to-mid and mid-to-new per-entry signature/kind/version/side/contract diffs
+over the used set are both 0. Per enumerated breaking surface:
+
+| Surface | Verdict |
+|---|---|
+| `entity_inside` both-sides | not touched (no such use) |
+| `living_breathe` gains `[air, max]` | not touched |
+| `server_list_ping` gains `address` (version 2) | not touched |
+| `Block.scaffolding_collision` / `attachment_direction` | not touched (no `Block` type use; `BlockHit` is unchanged) |
+| `GeneralEntityCategory` variants | not touched |
+| `SceneBlock.light` | not touched |
+| `SpecialModelPart.item_transform` | not touched |
+| `PoseOp` Rotate | not touched |
+| Datapack List/Object | not touched |
+| `type:Command` gains `denied` | touched, source-compatible: `Command::new`/`Command::op` signatures unchanged and `denied` defaults to `None`; no glue change. The wire layout change is absorbed by rebuilding this native package at the new pin |
+| trait `Host`/`Registrar`/`ServerHost`/`ClientHost` additive methods | touched as supertraits only; compile proved the defaults |
+
+`uses.json` grew 239 to 241 entries (the `Command.denied` field and its
+constructor line). `src/runtime.rs` is byte-identical to the 0.2.1 file
+(sha256 `95ba3e97b118…fca6c`); `src/lib.rs` and `src/support.rs` are unchanged.
+The only source-tree edits are the manifest flips (`horizon-mod.toml`:
+`horizon = "7ec3f5b…"`, `version = "0.2.2"`; `Cargo.toml` version mirror) and
+`tools/e2e.sh`'s default `CTL` pin (`horizon-11cd443` to `horizon-7ec3f5b`).
+No behaviour change and no scope growth; no irreconcilable surface, so nothing
+is `blocked(<symbol>)`.
+
+### Ladder (build-slots; queue-check first: local 5/5 running with a deep waiting list at boot, no orphan gateways lease; Tier R forwarded first per step)
+
+| Step | Route | Result | Evidence |
+|---|---|---|---|
+| tests | forwarded | 28 passed, 0 failed, EXIT:0 | `../_shared/evidence/gateways-recut7ec3f5b/sdk-test-forwarded.log` |
+| clippy / fmt | forwarded | exit 0, 0 warnings / no diff | `sdk-clippy-fmt-forwarded.log` |
+| package build | forwarded | `SDK 7ec3f5b … Built`, EXIT:0 | `sdk-build-forwarded1.log` |
+| package build x2 | forwarded | 35,930 B sha256 `5cf821a6…bcc0` both times, byte-identical (`cmp` clean) | `sdk-build-forwarded2.log`, `sdk-check-fits-forwarded.log` |
+| check | forwarded | `gateways 0.2.2 (native-mod, format native-1/7ec3f5b…/e59da90…, for 26.3)`, 35,930 bytes, EXIT:0 | `sdk-check-fits-forwarded.log` |
+| fits | forwarded passed with the explicit pin commit (`--build 7ec3f5b46c…`): `7ec3f5b made for`, EXIT:0. `--build nightly` fails fresh forwarded (`nightly-2026-12-13-7ec3f5b has no SDK in Horizon's releases list`, logged 3 attempts) because it resolves the newest nightly past this pin | `sdk-fits-forwarded4.log` (plus `sdk-fits-forwarded.log`, `sdk-fits-forwarded2.log`, `sdk-fits-forwarded3.log`) |
+| verify package | `verify-sdk-package.py gateways` | 1/1 verified, EXIT:0 (runtime byte-identical, 16 entries, no packed Cargo.lock) | `sdk-verify.log` |
+| game build | forwarded failed fresh (exit 127 relative path, then exit 7 far-side Nightly not synced) → scoped-local exact step with `HORIZON_LAUNCHER_OVERRIDE=ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher` | `native-7ec3f5b-0dcc6c17b4c7`, `Compiling gateways (1 of 1)`, EXIT:0 | `launcher-build-forwarded.log`, `launcher-build-forwarded2.log`, `launcher-build-local.log` |
+| e2e default | forwarded attempt failed fresh (EXIT:127, far-side export build exit 7) → scoped-local with the pin-built-launcher game | PASS + EXIT:0, every leg parsed (below) | `../_shared/evidence/gateways/e2e-default.log` |
+| e2e selftest | scoped-local (same leg route) | FAIL + EXIT:1 at the inverted reward assertion | `../_shared/evidence/gateways/e2e-selftest.log` |
+| e2e control game | scoped-local, `GAME=` the no-package control game | FAIL + EXIT:1 (`cannot give the gate pearl`, Unknown item) | `../_shared/evidence/gateways/e2e-control.log` |
+| log / package gates | `check-e2e-logs.py gateways --strict`; `check-slice.py gateways --strict` | both exit 0 | slice report `var/migration/slice-gateways-recut7ec3f5b.md` |
+
+Tier G: skipped — this brief names no author-repo workflow probe, and no repo
+or branch was created for it.
+
+### Full scenario re-proven on the new bytes (legs stated in the gate log before running)
+
+Behaviour unchanged; every leg below parsed exact in `e2e-default.log`:
+
+- Control game (no package): pearl give answered `Unknown item 'gateways:gate_pearl'`
+  with `pearls == 0`; recipe give answered `Unknown recipe: gateways:emerald_grove`.
+- Arena in The End: parsed dimension `minecraft:the_end`, stone floor read back.
+- Pearls `2` landed; recipe reply `Unlocked 1 recipe(s)` (not Unknown recipe).
+- Pearl use on the block: creative keeps `pearls == 2`.
+- Second use while open: no second gateway (wave 1 counted 5, not 10).
+- World save (`ctl save` ok) is not a world close: the gateway kept running.
+- Setup-time-corrected 200-tick timer (tick read before the opening click):
+  `zombies after 182 ticks: 0`, then `zombies after 222 ticks: 5`.
+- Unkilled wave pays nothing: hay `0 -> 0` over 100 ticks alive.
+- Wave 1 killed: hay `0 -> 16` exact (floor+bag), and `16` again 60 ticks later
+  (granted once).
+- Wave 2 after its setup: `spiders == 5`.
+- `/gateways list` parsed line `Carried gateways: gateways:emerald_grove`;
+  `/gateways open 0.5 100 6.5 gateways:emerald_grove` accepted (`ok:true`),
+  after which `zombies: 5, spiders: 5`.
+- PASS line followed by `EXIT:0`.
+
+Counterfactuals: `SELFTEST=1` failed EXIT:1 with `FAIL: SELFTEST: the wave
+paid 16 hay blocks, and the inverted expectation said it would not`; the
+control-game-only run failed EXIT:1 with `FAIL: cannot give the gate pearl`
+(Unknown item). No flakes; no identical-bytes reruns were needed.
+
+### Coverage (unchanged behaviour, re-proven)
+
+| Family | Status on 0.2.2 |
+|---|---|
+| gate pearl item + emerald-grove recipe (result component carries the gateway id) | tested (control Unknown item/recipe; package give 2, recipe Unlocked) |
+| pearl placement lift + spacing refusal (second use) | tested (creative keeps 2; second use opens nothing, wave counts 5 not 10) |
+| wave machine: 200-tick setup, 5 zombies, 200-tick no-player grace, leash | tested (182 ticks 0, 222 ticks 5; grace/leash are unit-tested runtime rules, unchanged) |
+| wave rewards split in fours, paid once on completion | tested (+16 exact, still 16 sixty ticks later; unkilled wave 0) |
+| wave advance to wave 2 (5 spiders) | tested (`spiders == 5`) |
+| world epoch binding + world-close clearing | tested (unit tests, unchanged) and the save-is-not-a-close leg in game |
+| `/gateways open` with a namespaced id, `/gateways list` | tested (parsed list line; second gateway 5 zombies, first undisturbed) |
+| waves 3-4, completion summons, other seven gateways, attribute/gear modifiers, `entity_loot`, failure explosion, lives, persistence, gateway entity/renderer, pearl tooltip/size models | not ported — unchanged gaps below |
+
+### Changelog (0.2.2)
+
+> **0.2.2 — recut at pin 7ec3f5b.** The 0.2.1 package rebuilt unchanged against
+> Horizon `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` (launcher 0.2.109): no
+> source change was needed (the one touched breaking surface, Command gaining
+> an optional denied text, keeps its constructors), `src/runtime.rs` stays
+> byte-identical, and the full in-game scenario is re-proven on the new bytes:
+> the pearl and recipe load only with this package, wave 1 spawns its five
+> zombies after the 200-tick setup measured from the opening click, an active
+> wave pays nothing and refuses a second gateway, a world save leaves the
+> gateway running, the killed wave pays exactly 16 hay blocks once and
+> advances to wave 2, and the commands open and list gateways.
+
+### Gaps left after this slice
+
+Unchanged from the 0.2.1 record: the other seven gateway definitions and their
+recipes; wave attribute/effect/gear modifiers, `entity_loot` rewards, failure
+explosions and lives; persistence across a world reload (memory only); the
+gateway entity itself (portal, boss bar, particles, sound); the pearl tooltip
+and size-driven model; JEI/Jade compat, the `gates_defeated` statistic and the
+advancement trigger. The registry entry text still says the pin has no
+attribute API; that wording is the publisher's to refresh, not this slice's
+(registry versions are publisher-owned here).
+
+### Next slice
+
+**Persist open gateways across a world reload.** Gap line: Deviations above
+("Memory only. A world reload closes every open gateway … a persistence file
+would be the next slice") and gap 2 in the slice list. It fits the `deep` tier
+already chosen (same server record, plus a `<world>/gateways/` state file
+written on save and reloaded on open, epoch-checked as the record already is).
+Concrete in-game assertion: open a gateway in The End, `ctl save`, quit and
+relaunch the same world, then parse `ctl entities` — wave 1's five zombies
+still spawn after the remaining setup ticks with no new pearl click, while a
+fresh world (`ctl state` world differs) holds no gate at all; `SELFTEST=1`
+inverting the relaunch expectation must FAIL EXIT:1.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port

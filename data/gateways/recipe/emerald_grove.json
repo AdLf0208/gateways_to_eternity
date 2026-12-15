@@ -4,8 +4,8 @@
   "group": "gateways",
   "pattern": ["FFF", "FAF", "FFF"],
   "key": {
-    "F": { "tag": "minecraft:flowers" },
-    "A": { "item": "minecraft:ender_eye" }
+    "F": "#minecraft:flowers",
+    "A": "minecraft:ender_eye"
   },
   "result": {
     "id": "gateways:gate_pearl",

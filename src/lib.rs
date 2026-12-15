@@ -28,7 +28,7 @@ pub mod support;
 
 use mod_api::{
     self, Flow, Hooks, HostSide, LevelTickPostEvent, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost,
+    RegistrationContext, RunModCommandEvent, ServerHost, WorldLifecycleEvent,
 };
 
 /// The mod keeps no state of its own: the open gateways live in `support`'s list, so
@@ -62,5 +62,11 @@ impl Hooks for Mod {
     /// place, which the spawn, teleport and removal helpers need).
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         support::level_tick(host, event);
+    }
+
+    /// A world closed: forget every open gateway, so no entity handle it recorded is
+    /// ever resolved in the next world's epoch.
+    fn world_lifecycle(&self, host: &mut dyn ServerHost, event: &mut WorldLifecycleEvent<'_>) {
+        support::world_lifecycle(host, event);
     }
 }

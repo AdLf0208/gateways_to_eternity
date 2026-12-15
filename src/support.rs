@@ -19,7 +19,7 @@ use mod_api::{
     Command, CommandArgument, CommandArgumentValue, Compound, Flow, Host, HostSide,
     HostTransaction, Identifier, InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack,
     LevelRef, LevelTickPostEvent, PermissionLevel, Registrar, RemovalReason, RunModCommandEvent,
-    ServerHost, Tag, Text, UseOnEvent,
+    ServerHost, Tag, Text, UseOnEvent, WorldEpoch, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{self, Effect, GATEWAY_KEY, Gate, Probe, Rng, TickView, XorShift};
@@ -36,14 +36,13 @@ pub const CUSTOM_NAME: &str = "CustomName";
 
 /// A dropped reward waits this long before it may be picked up (`Wave`'s rewards are
 /// ordinary item entities; upstream leaves the default 10-tick pickup delay).
-pub const PICKUP_DELAY: i16 = 10;
-
-/// The entity a reward stack is dropped as.
-pub const ITEM_ENTITY: &str = "minecraft:item";
+pub const PICKUP_DELAY: u32 = 10;
 
 /// `/gateways open <x> <y> <z> <type>` — upstream's `/open_gateway <pos> <type>`
-/// (`command/GatewayCommand.java`) at its `GAMEMASTERS` level.
-pub const OPEN_USAGE: &str = "gateways open <x:number> <y:number> <z:number> <gateway:word>";
+/// (`command/GatewayCommand.java`) at its `GAMEMASTERS` level. The gateway is a resource
+/// location (`id`): Brigadier's `word` rejects the `:` of a namespaced id, so a `word` here
+/// refused every id at the dispatcher and the command could never open anything.
+pub const OPEN_USAGE: &str = "gateways open <x:number> <y:number> <z:number> <gateway:id>";
 
 /// `/gateways list`.
 pub const LIST_USAGE: &str = "gateways list";
@@ -83,6 +82,11 @@ pub enum OpenError {
 
 /// An open gateway and the randomness its spawn placement draws from.
 struct Live {
+    /// The open of the world this gateway belongs to (`LevelRef::epoch`). A gate's tracked
+    /// mobs are raw entity ids, and an id is only meaningful inside the world it was read
+    /// from: after a save switch in the same process the same number names another world's
+    /// entity, so a gate never outlives (or leaks into) the world it was opened in.
+    world: WorldEpoch,
     gate: Gate,
     rng: XorShift,
 }
@@ -95,6 +99,40 @@ struct Live {
 fn live() -> MutexGuard<'static, Vec<Live>> {
     static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The open gateways a tick of `world`'s `dimension` may act on: the world's epoch first,
+/// then the dimension name. A gate of another world is never selected, however its
+/// dimension is called.
+fn open_in<'a>(
+    live: &'a [Live],
+    world: WorldEpoch,
+    dimension: &'a str,
+) -> impl Iterator<Item = &'a Live> + 'a {
+    live.iter()
+        .filter(move |open| open.world == world && open.gate.dimension() == dimension)
+}
+
+/// Drop every open gateway and answer how many went: the world closed, so no handle it
+/// handed out may be resolved in the next world's epoch.
+fn close_all(live: &mut Vec<Live>) -> usize {
+    let dropped = live.len();
+    live.clear();
+    dropped
+}
+
+/// A world closed (or failed to open): forget every gateway. Nothing persists, so this is
+/// also the end of the slice's memory-only record, and the next open starts from zero.
+pub fn world_lifecycle(_host: &mut dyn ServerHost, event: &mut WorldLifecycleEvent<'_>) {
+    match event.phase {
+        WorldPhase::WorldCloseFinal
+        | WorldPhase::WorldCloseFailed
+        | WorldPhase::WorldOpenFailed => {
+            let _ = close_all(&mut live());
+        }
+        // `WorldPhase` is non-exhaustive: a phase this pin adds later needs no handling here.
+        _ => {}
+    }
 }
 
 /// The level as the spawn placement sees it: collision shapes and the world's
@@ -235,15 +273,14 @@ fn open_at(
 ) -> Result<(), OpenError> {
     {
         let guard = live();
-        let clashes = guard.iter().any(|open| {
-            open.gate.dimension() == dimension
-                && runtime::overlaps(
-                    pos,
-                    def.size,
-                    open.gate.pos(),
-                    open.gate.def().size,
-                    def.rules.spacing,
-                )
+        let clashes = open_in(&guard, level.epoch(), dimension).any(|open| {
+            runtime::overlaps(
+                pos,
+                def.size,
+                open.gate.pos(),
+                open.gate.def().size,
+                def.rules.spacing,
+            )
         });
         if clashes {
             return Err(OpenError::Spacing);
@@ -258,6 +295,7 @@ fn open_at(
     }
     let seed = pos[0].to_bits() ^ (pos[2].to_bits() << 32) ^ summoner as u64;
     live().push(Live {
+        world: level.epoch(),
         gate: Gate::new(def, dimension, pos, summoner),
         rng: XorShift::seeded(seed),
     });
@@ -280,16 +318,22 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
     let Some(dimension) = level.dimension().id(&*host) else {
         return;
     };
+    let world = level.epoch();
     let dimension = dimension.as_str();
     let mut guard = live();
     if guard.is_empty() {
         return;
     }
+    // Only the gates this world opened: an entity id from another world's epoch is never
+    // looked up (it would name an unrelated entity here).
+    let selected: Vec<usize> = guard
+        .iter()
+        .enumerate()
+        .filter(|(_, open)| open.world == world && open.gate.dimension() == dimension)
+        .map(|(index, _)| index)
+        .collect();
     let mut closed = Vec::new();
-    for index in 0..guard.len() {
-        if guard[index].gate.dimension() != dimension {
-            continue;
-        }
+    for index in selected {
         let gate_pos = guard[index].gate.pos();
         let leash_sq = guard[index].gate.def().rules.leash_range_sq();
         let nearby = level.online_players(host).is_some_and(|players| {
@@ -319,7 +363,14 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
         };
         let mut spawned = Vec::new();
         for effect in effects {
-            apply(host, dimension, &mut guard[index], effect, &mut spawned);
+            apply(
+                host,
+                level,
+                dimension,
+                &mut guard[index],
+                effect,
+                &mut spawned,
+            );
         }
         if !spawned.is_empty() {
             guard[index].gate.add_spawned(spawned);
@@ -336,6 +387,7 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
 /// Do one effect. `spawned` collects the ids the wave now tracks.
 fn apply(
     host: &mut dyn ServerHost,
+    level: LevelRef,
     dimension: &str,
     open: &mut Live,
     effect: Effect,
@@ -357,18 +409,14 @@ fn apply(
             }
         },
         Effect::Drop { item, count } => {
-            let Some(item_nbt) = item_stack(host, item, count).and_then(|stack| stack.to_nbt(host))
-            else {
+            let Some(stack) = item_stack(host, item, count) else {
                 return;
             };
-            let x = pos[0] + (open.rng.next_f64() - 0.5);
-            let z = pos[2] + (open.rng.next_f64() - 0.5);
-            host.summon(
-                dimension,
-                ITEM_ENTITY,
-                [x, pos[1] + 1.5, z],
-                drop_tag(item_nbt),
-            );
+            // A typed item entity, not `/summon minecraft:item` with an NBT compound: the
+            // compound shape the 0.2.0 glue built spawned no item in game (the wave paid
+            // nothing in the first in-game run this package ever had).
+            let at = drop_position(pos, &mut open.rng);
+            let _ = level.spawn_item(host, at[0], at[1], at[2], stack, PICKUP_DELAY);
         }
         Effect::Summon { kind, pos } => {
             host.summon(dimension, kind, pos, Compound::new());
@@ -445,7 +493,7 @@ fn open_command(host: &mut dyn ServerHost, event: &RunModCommandEvent<'_>) {
         note(host, USAGE_LINE);
         return;
     };
-    let Some(def) = runtime::gateway(id) else {
+    let Some(def) = runtime::gateway(&id) else {
         note(host, format!("Unknown Gateway: {id}"));
         return;
     };
@@ -479,16 +527,19 @@ pub fn subcommand(literals: &[String]) -> Option<Sub> {
 }
 
 /// The position and the gateway id of `/gateways open`'s arguments, or `None` when
-/// one is missing or mistyped.
-pub fn open_arguments(arguments: &[CommandArgument]) -> Option<([f64; 3], &str)> {
+/// one is missing or mistyped. The declared kind is `id`, delivered as a resource location;
+/// a plain word is accepted too, so a tree that still spells it `word` says the same thing.
+pub fn open_arguments(arguments: &[CommandArgument]) -> Option<([f64; 3], String)> {
     let number = |name: &str| match argument(arguments, name) {
         Some(CommandArgumentValue::Number(value)) => Some(*value),
         _ => None,
     };
-    let Some(CommandArgumentValue::String(gateway)) = argument(arguments, "gateway") else {
-        return None;
+    let gateway = match argument(arguments, "gateway")? {
+        CommandArgumentValue::Id(id) => id.to_string(),
+        CommandArgumentValue::String(text) => text.clone(),
+        _ => return None,
     };
-    Some(([number("x")?, number("y")?, number("z")?], gateway.as_str()))
+    Some(([number("x")?, number("y")?, number("z")?], gateway))
 }
 
 fn argument<'a>(arguments: &'a [CommandArgument], name: &str) -> Option<&'a CommandArgumentValue> {
@@ -512,12 +563,14 @@ pub fn name_nbt(name: Option<&str>) -> Compound {
     nbt
 }
 
-/// The summon compound of one dropped reward stack.
-pub fn drop_tag(item: Compound) -> Compound {
-    let mut tag = Compound::new();
-    tag.insert("Item".into(), Tag::Compound(item));
-    tag.insert("PickupDelay".into(), Tag::Short(PICKUP_DELAY));
-    tag
+/// Where one dropped reward lands: the gateway's own feet, one and a half blocks up, scattered
+/// by up to half a block either way on x and z (`GatewayEntity.dropRewards`).
+fn drop_position(pos: [f64; 3], rng: &mut XorShift) -> [f64; 3] {
+    [
+        pos[0] + (rng.next_f64() - 0.5),
+        pos[1] + 1.5,
+        pos[2] + (rng.next_f64() - 0.5),
+    ]
 }
 
 /// The line an [`OpenError`] answers with (`error.gateways.*`).
@@ -560,6 +613,62 @@ pub fn declare(r: &mut dyn Registrar) {
 mod tests {
     use super::*;
 
+    /// A live record for a world, opened in `dimension` by `summoner` (the fields the tick
+    /// selects on; nothing here asks the game).
+    fn live_in(world: u64, dimension: &str, summoner: u128) -> Live {
+        let def =
+            runtime::gateway(runtime::EMERALD_GROVE).expect("the carried gateway is in runtime");
+        Live {
+            world: WorldEpoch::new(world),
+            gate: Gate::new(def, dimension, [0.5, 100.0, 0.5], summoner),
+            rng: XorShift::seeded(1),
+        }
+    }
+
+    /// The review finding: a gate used to be keyed by the dimension name alone, so a raw entity
+    /// id recorded before a save switch could be resolved against the new world's epoch and
+    /// resume, teleport or discard an unrelated entity. A gate is ticked only in the world it was
+    /// opened in, even when the dimension name is the same.
+    #[test]
+    fn gates_of_another_world_are_never_ticked() {
+        let live = vec![
+            live_in(1, "minecraft:overworld", 11),
+            live_in(2, "minecraft:overworld", 22),
+        ];
+        let second: Vec<u128> = open_in(&live, WorldEpoch::new(2), "minecraft:overworld")
+            .map(|open| open.gate.summoner())
+            .collect();
+        assert_eq!(second, vec![22], "world 2's tick saw another world's gate");
+        let none: Vec<u128> = open_in(&live, WorldEpoch::new(3), "minecraft:overworld")
+            .map(|open| open.gate.summoner())
+            .collect();
+        assert!(
+            none.is_empty(),
+            "a world with no gates ticked someone else's"
+        );
+        let first_dim: Vec<u128> = open_in(&live, WorldEpoch::new(1), "minecraft:the_nether")
+            .map(|open| open.gate.summoner())
+            .collect();
+        assert!(
+            first_dim.is_empty(),
+            "the dimension name alone selected a gate"
+        );
+    }
+
+    /// The other half: closing a world drops every record, so no surviving handle is ever
+    /// resolved in the next world's epoch.
+    #[test]
+    fn closing_a_world_drops_its_gates() {
+        let mut live = vec![
+            live_in(1, "minecraft:overworld", 11),
+            live_in(2, "minecraft:the_nether", 22),
+        ];
+        let dropped = close_all(&mut live);
+        assert_eq!(dropped, 2, "a close kept a stale gate");
+        assert!(live.is_empty());
+        assert_eq!(close_all(&mut live), 0);
+    }
+
     fn argument(name: &str, value: CommandArgumentValue) -> CommandArgument {
         CommandArgument::new(name.to_owned(), value)
     }
@@ -590,7 +699,30 @@ mod tests {
         ];
         assert_eq!(
             open_arguments(&arguments),
-            Some(([0.5, 100.0, 6.5], runtime::EMERALD_GROVE))
+            Some(([0.5, 100.0, 6.5], runtime::EMERALD_GROVE.to_owned()))
+        );
+    }
+
+    /// The review fix: `gateway:word` could never carry `gateways:emerald_grove` — Brigadier's
+    /// `word` rejects `:`, so `/gateways open …` answered "Expected whitespace to end one
+    /// argument" in game and no gateway opened. The declared kind is `id` (vanilla's
+    /// resource location), which accepts a namespace and is delivered as `Id`.
+    #[test]
+    fn the_open_arguments_take_a_namespaced_gateway_id() {
+        assert!(
+            OPEN_USAGE.contains("<gateway:id>"),
+            "the usage must declare a resource-location argument: {OPEN_USAGE}"
+        );
+        let id = Identifier::parse(runtime::EMERALD_GROVE).expect("the carried id parses");
+        let arguments = vec![
+            argument("x", CommandArgumentValue::Number(0.5)),
+            argument("y", CommandArgumentValue::Number(100.0)),
+            argument("z", CommandArgumentValue::Number(6.5)),
+            argument("gateway", CommandArgumentValue::Id(id)),
+        ];
+        assert_eq!(
+            open_arguments(&arguments),
+            Some(([0.5, 100.0, 6.5], runtime::EMERALD_GROVE.to_owned()))
         );
     }
 
@@ -628,14 +760,30 @@ mod tests {
         assert_eq!(tag(&name_nbt(None), CUSTOM_NAME), None);
     }
 
+    /// The reward drop is a *typed* item entity (`LevelRef::spawn_item`), not a
+    /// `/summon minecraft:item` with a compound: the 0.2.0 glue built that compound and the
+    /// engine spawned no item at all, which this port's first in-game run found (the wave paid
+    /// nothing). The position is the source's `pos.y + 1.5`, scattered by up to half a block on
+    /// x and z (`GatewayEntity.dropRewards`).
     #[test]
-    fn a_reward_drop_is_an_item_entity_with_a_pickup_delay() {
-        let dropped = drop_tag(Compound::new());
-        assert_eq!(
-            tag(&dropped, "PickupDelay"),
-            Some(&Tag::Short(PICKUP_DELAY))
-        );
-        assert_eq!(tag(&dropped, "Item"), Some(&Tag::Compound(Compound::new())));
+    fn a_reward_drop_lands_at_the_gateways_feet_and_scatters() {
+        let mut rng = XorShift::seeded(7);
+        let pos = [10.0, 100.0, -3.0];
+        for _ in 0..64 {
+            let at = drop_position(pos, &mut rng);
+            assert!(
+                (at[0] - pos[0]).abs() < 0.5,
+                "x spread {} is not within half a block",
+                at[0] - pos[0]
+            );
+            assert!(
+                (at[2] - pos[2]).abs() < 0.5,
+                "z spread {} is not within half a block",
+                at[2] - pos[2]
+            );
+            assert_eq!(at[1], pos[1] + 1.5);
+        }
+        assert_eq!(PICKUP_DELAY, 10, "vanilla's block-drop delay");
     }
 
     #[test]
