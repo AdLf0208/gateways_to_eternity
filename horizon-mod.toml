@@ -1,6 +1,6 @@
 id = "gateways"
 name = "Gateways to Eternity"
-version = "0.2.4"
+version = "0.2.5"
 description = """A port of Gateways to Eternity for Horizon: a gate pearl opens a gateway, the gateway runs
 its wave list, and each wave pays out when its mobs die. The slice carries one gateway,
 gateways:emerald_grove, with the jar's full four-wave list, its wave and completion rewards, the

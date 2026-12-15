@@ -107,10 +107,48 @@ struct Live {
     /// save time there is no level in place, so the UUIDs a snapshot carries
     /// (`wave_entities` upstream) must already be recorded here.
     mob_uuids: Vec<(u32, u128)>,
-    /// Temporary loot entities (`Reward.EntityLootReward` rolls) not yet
-    /// dead: a fresh spawn's hurt can be refused (spawn invulnerability), so
-    /// the tick re-hurts them until their death drops have fallen.
-    temp_loot: Vec<u32>,
+}
+
+/// One temporary loot entity (`Reward.EntityLootReward`): summoned to be
+/// hurt-killed for its drops, credited to `summoner`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TempLoot {
+    id: u32,
+    summoner: u128,
+    attempts: u32,
+}
+
+/// How many tick hurts a temp gets before it is discarded instead (upstream
+/// discards its temp entity after the rolls either way).
+const MAX_TEMP_ATTEMPTS: u32 = 200;
+
+/// The loot temps still dying, process-wide rather than per gate: a gate
+/// that completes closes the same tick its completion loot spawns, and its
+/// temps a refused first hurt left alive would otherwise leak standing at
+/// the gateway forever (measured in game).
+fn temp_loot() -> MutexGuard<'static, Vec<TempLoot>> {
+    static TEMPS: Mutex<Vec<TempLoot>> = Mutex::new(Vec::new());
+    TEMPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Partition the temps after one tick of hurts: still-alive ones under the
+/// attempt cap are kept for the next tick, expired ones are returned for
+/// discarding, and dead ones (their drops have fallen) drop out.
+fn temps_step(temps: Vec<TempLoot>, alive: impl Fn(u32) -> bool) -> (Vec<TempLoot>, Vec<u32>) {
+    let mut kept = Vec::new();
+    let mut discard = Vec::new();
+    for mut temp in temps {
+        if !alive(temp.id) {
+            continue;
+        }
+        temp.attempts += 1;
+        if temp.attempts >= MAX_TEMP_ATTEMPTS {
+            discard.push(temp.id);
+        } else {
+            kept.push(temp);
+        }
+    }
+    (kept, discard)
 }
 
 /// The gateways open in this process. `Hooks` is `Send + Sync` and the record is
@@ -151,9 +189,11 @@ pub fn world_lifecycle(host: &mut dyn ServerHost, event: &mut WorldLifecycleEven
         WorldPhase::WorldCloseFinal | WorldPhase::WorldCloseFailed => {
             save_gates(host);
             let _ = close_all(&mut live());
+            temp_loot().clear();
         }
         WorldPhase::WorldOpenFailed => {
             let _ = close_all(&mut live());
+            temp_loot().clear();
         }
         // `WorldPhase` is non-exhaustive: a phase this pin adds later needs no handling here.
         _ => {}
@@ -236,7 +276,6 @@ fn ensure_loaded(host: &dyn ServerHost, epoch: WorldEpoch) {
             rng: XorShift::seeded(seed),
             pending,
             mob_uuids: Vec::new(),
-            temp_loot: Vec::new(),
         });
     }
 }
@@ -406,7 +445,6 @@ fn open_at(
         rng: XorShift::seeded(seed),
         pending: Vec::new(),
         mob_uuids: Vec::new(),
-        temp_loot: Vec::new(),
     });
     Ok(())
 }
@@ -432,6 +470,35 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
     // The first tick of a new epoch restores this save's gateways before
     // anything asks whether any are open.
     ensure_loaded(host, world);
+    // Loot temps a refused hurt left alive get hurt again each tick until
+    // their death drops have fallen, whoever owns them now (a completed
+    // gate is already gone); expired ones are discarded as upstream
+    // discards its temp entity.
+    {
+        let mut temps = temp_loot();
+        if !temps.is_empty() {
+            let taken = std::mem::take(&mut *temps);
+            let (kept, discard) = temps_step(taken, |id| host.entity(id).is_some());
+            for temp in &kept {
+                if let Some(victim) = host.entity(temp.id) {
+                    let summoner_entity = host.player(temp.summoner).map(|player| player.entity());
+                    let _ = victim.hurt(
+                        host,
+                        "minecraft:generic_kill",
+                        1_000_000.0,
+                        summoner_entity,
+                        summoner_entity,
+                    );
+                }
+            }
+            for id in discard {
+                if let Some(victim) = host.entity(id) {
+                    victim.remove(host, RemovalReason::Discarded);
+                }
+            }
+            *temps = kept;
+        }
+    }
     let mut guard = live();
     if guard.is_empty() {
         return;
@@ -456,27 +523,6 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
                     .is_some_and(|pos| distance_sq(pos, gate_pos) <= leash_sq)
             })
         });
-        // Loot temps a refused hurt left alive get hurt again each tick
-        // until their death drops have fallen (measured in game).
-        if !guard[index].temp_loot.is_empty() {
-            let summoner_entity = host
-                .player(guard[index].gate.summoner())
-                .map(|player| player.entity());
-            let mut alive = Vec::new();
-            for id in guard[index].temp_loot.drain(..) {
-                if let Some(victim) = host.entity(id) {
-                    let _ = victim.hurt(
-                        host,
-                        "minecraft:generic_kill",
-                        1_000_000.0,
-                        summoner_entity,
-                        summoner_entity,
-                    );
-                    alive.push(id);
-                }
-            }
-            guard[index].temp_loot = alive;
-        }
         // Restored wave mobs resolve by UUID in the level in place, as
         // upstream re-resolves `unresolvedWaveEntities` when they load.
         if !guard[index].pending.is_empty() {
@@ -593,7 +639,11 @@ fn apply(
                 let Some(temp) = host.summon(dimension, entity, pos, Compound::new()) else {
                     continue;
                 };
-                open.temp_loot.push(temp);
+                temp_loot().push(TempLoot {
+                    id: temp,
+                    summoner,
+                    attempts: 1,
+                });
                 if let Some(victim) = host.entity(temp) {
                     let _ = victim.hurt(
                         host,
@@ -879,8 +929,44 @@ mod tests {
             rng: XorShift::seeded(1),
             pending: Vec::new(),
             mob_uuids: Vec::new(),
-            temp_loot: Vec::new(),
         }
+    }
+
+    #[test]
+    fn loot_temps_step_drops_the_dead_keeps_the_living_and_discards_the_expired() {
+        let temps = vec![
+            TempLoot {
+                id: 1,
+                summoner: 9,
+                attempts: 3,
+            },
+            TempLoot {
+                id: 2,
+                summoner: 9,
+                attempts: MAX_TEMP_ATTEMPTS - 1,
+            },
+            TempLoot {
+                id: 3,
+                summoner: 9,
+                attempts: 7,
+            },
+        ];
+        // 1 and 3 are gone (died: drops fallen); 2 lives but expires this tick.
+        let (kept, discard) = temps_step(temps, |id| id == 2);
+        assert!(kept.is_empty());
+        assert_eq!(discard, [2]);
+        // A living temp under the cap is kept with one more attempt.
+        let (kept, discard) = temps_step(
+            vec![TempLoot {
+                id: 5,
+                summoner: 9,
+                attempts: 3,
+            }],
+            |_| true,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].attempts, 4);
+        assert!(discard.is_empty());
     }
 
     /// The review finding: a gate used to be keyed by the dimension name alone, so a raw entity

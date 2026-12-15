@@ -32,8 +32,8 @@
 #      what proves the restore (a game that forgot the gates pays nothing).
 #  11. a fresh world holds no gateway: no zombies spawn and no hay appears.
 #
-# SELFTEST=1 inverts the basic/blaze wave-1 count (step 10), so the run MUST
-# end `FAIL:` naming the observed count and exit non-zero - the proof that the
+# SELFTEST=1 inverts the basic/blaze wave-3 count, so the run MUST end
+# `FAIL:` naming the observed count and exit non-zero - the proof that the
 # wave-count assertion can fail. (The persistence leg keeps its own inverted
 # expectation for a run that reaches it.)
 #
@@ -391,10 +391,6 @@ for _ in $(seq 1 60); do
     [ "$blazes" -ge 3 ] && break
 done
 echo "  blazes after wave 1 setup: $blazes (jar declares 3)"
-if [ "$SELFTEST" = 1 ]; then
-    [ "$blazes" -ne 3 ] \
-        || fail "SELFTEST: basic/blaze wave 1 spawned $blazes blazes (the jar declares 3), and the inverted expectation said it would not"
-fi
 [ "$blazes" -eq 3 ] || fail "basic/blaze wave 1 spawned $blazes blazes, expected exactly 3"
 rod_total() {
     local floor bag
@@ -442,6 +438,195 @@ for _ in $(seq 1 24); do
 done
 echo "  blaze rods after wave 2 entity_loot (15 rolls): $rods_before2 -> $rods_after2"
 [ "$rods_after2" -gt "$rods_before2" ] || fail "wave 2 paid no blaze rods from its 15 entity_loot rolls"
+
+echo "== basic/blaze wave 3: exactly five blazes after its 200-tick setup =="
+ctl wait 170
+early3=$(mobs minecraft:blaze)
+echo "  blazes 170 ticks into wave 3 setup: $early3 (setup is 200)"
+[ "$early3" -eq 0 ] || fail "wave 3 spawned $early3 blazes before its 200-tick setup elapsed"
+blazes=0
+for _ in $(seq 1 60); do
+    ctl wait 5 >/dev/null
+    blazes=$(mobs minecraft:blaze)
+    [ "$blazes" -eq 5 ] && break
+done
+echo "  blazes after wave 3 setup: $blazes (jar declares 5)"
+if [ "$SELFTEST" = 1 ]; then
+    [ "$blazes" -ne 5 ] \
+        || fail "SELFTEST: basic/blaze wave 3 spawned $blazes blazes (the jar declares 5), and the inverted expectation said it would not"
+fi
+[ "$blazes" -eq 5 ] || fail "basic/blaze wave 3 spawned $blazes blazes, expected exactly 5"
+rods_before3=$(rod_total)
+ctl command "kill @e[type=minecraft:blaze]" >/dev/null || fail "cannot kill wave 3"
+rods_after3=$rods_before3
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    rods_after3=$(rod_total)
+    [ "$rods_after3" -gt "$rods_before3" ] && break
+done
+echo "  blaze rods after wave 3 entity_loot (20 rolls): $rods_before3 -> $rods_after3"
+[ "$rods_after3" -gt "$rods_before3" ] || fail "wave 3 paid no blaze rods from its 20 entity_loot rolls"
+
+echo "== basic/blaze wave 4: exactly six blazes after its 280-tick setup =="
+ctl wait 260
+early4=$(mobs minecraft:blaze)
+echo "  blazes 260 ticks into wave 4 setup: $early4 (setup is 280)"
+[ "$early4" -eq 0 ] || fail "wave 4 spawned $early4 blazes before its 280-tick setup elapsed"
+blazes=0
+for _ in $(seq 1 60); do
+    ctl wait 5 >/dev/null
+    blazes=$(mobs minecraft:blaze)
+    [ "$blazes" -eq 6 ] && break
+done
+echo "  blazes after wave 4 setup: $blazes (jar declares 6)"
+[ "$blazes" -eq 6 ] || fail "basic/blaze wave 4 spawned $blazes blazes, expected exactly 6"
+rods_before4=$(rod_total)
+ctl command "kill @e[type=minecraft:blaze]" >/dev/null || fail "cannot kill wave 4"
+rods_after4=$rods_before4
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    rods_after4=$(rod_total)
+    [ "$rods_after4" -gt "$rods_before4" ] && break
+done
+echo "  blaze rods after wave 4 entity_loot (25 rolls): $rods_before4 -> $rods_after4"
+[ "$rods_after4" -gt "$rods_before4" ] || fail "wave 4 paid no blaze rods from its 25 entity_loot rolls"
+
+echo "== basic/blaze wave 5: exactly seven blazes after its 340-tick setup, health 27.0 =="
+ctl wait 320
+early5=$(mobs minecraft:blaze)
+echo "  blazes 320 ticks into wave 5 setup: $early5 (setup is 340)"
+[ "$early5" -eq 0 ] || fail "wave 5 spawned $early5 blazes before its 340-tick setup elapsed"
+blazes=0
+for _ in $(seq 1 60); do
+    ctl wait 5 >/dev/null
+    blazes=$(mobs minecraft:blaze)
+    [ "$blazes" -eq 7 ] && break
+done
+echo "  blazes after wave 5 setup: $blazes (jar declares 7)"
+[ "$blazes" -eq 7 ] || fail "basic/blaze wave 5 spawned $blazes blazes, expected exactly 7"
+blaze5_0=$(ctl entities 24 minecraft:blaze | jq -c '.entities[0] // {}')
+echo "  first wave-5 blaze entity: $blaze5_0"
+echo "$blaze5_0" | jq -e '.health == 27' >/dev/null \
+    || fail "a wave-5 blaze reads health $(echo "$blaze5_0" | jq -r '.health // "none"'), expected 27 with its x1.35 max_health modifier"
+
+echo "== basic/blaze wave 5 persistence: save and relaunch mid-wave, no new click =="
+save_reply=$(ctl save 2>&1 | tr -d '\n')
+echo "  save before blaze relaunch: $save_reply"
+ctl quit >/dev/null 2>&1 || true
+sleep 6
+rm -f "$SOCK"
+launch "$WORLD" "$GAME"
+ctl wait 20
+dimension=$(ctl state | jq -r '.dimension')
+echo "  dimension after blaze relaunch: $dimension"
+[ "$dimension" = "minecraft:the_end" ] || fail "the player relaunched in $dimension, not The End"
+run_cmd "tp @s -6.5 100 -6.5"
+ctl wait 40
+blazes=$(mobs minecraft:blaze)
+echo "  blazes after relaunch (restored wave 5, no click): $blazes (jar declares 7)"
+[ "$blazes" -eq 7 ] || fail "the restored wave 5 holds $blazes blazes, expected exactly 7"
+
+echo "== basic/blaze wave 5 completion: experience 500 on pickup, then 75-roll completion loot =="
+# `xp query points` is the current level's remainder, not the total (measured:
+# +500 points reads level 19 + 7 points), so totals are reconstructed from
+# levels+points with the vanilla curve. Mob deaths by /kill or /damage drop
+# no xp orbs at this pin (measured probe); only orbs the gate itself awards
+# (and any hurt-kill temp drops) can appear below.
+xp_total() {
+    local levels points k total=0
+    levels=$(ctl command "xp query @s levels" 2>&1 | tr -d '\n' | grep -oE '[0-9]+ experience levels' | grep -oE '^[0-9]+' || true)
+    points=$(ctl command "xp query @s points" 2>&1 | tr -d '\n' | grep -oE '[0-9]+ experience points' | grep -oE '^[0-9]+' || true)
+    if [ -z "$levels" ] || [ -z "$points" ]; then echo ""; return; fi
+    k=0
+    while [ "$k" -lt "$levels" ]; do
+        if [ "$k" -lt 16 ]; then total=$((total + 2*k + 7));
+        elif [ "$k" -lt 31 ]; then total=$((total + 5*k - 38));
+        else total=$((total + 9*k - 158)); fi
+        k=$((k + 1))
+    done
+    echo $((total + points))
+}
+ctl command "kill @e[type=minecraft:experience_orb]" >/dev/null
+ctl wait 10
+stray_orbs=$(ctl entities 64 minecraft:experience_orb | jq -r '.entities | length')
+echo "  stray orbs after the clear: $stray_orbs"
+[ "$stray_orbs" -eq 0 ] || fail "stray experience orbs survived the clear ($stray_orbs), so the pickup delta could not be isolated"
+xp_before=$(xp_total)
+echo "  total experience before wave-5 kill: $xp_before"
+[ -n "$xp_before" ] || fail "xp query gave no balance before the kill"
+rods_before_completion=$(rod_total)
+ctl command "kill @e[type=minecraft:blaze]" >/dev/null || fail "cannot kill wave 5"
+run_cmd "tp @s 5.5 100 -5.5"
+ctl wait 120
+orb_reply=$(ctl entities 64 minecraft:experience_orb)
+orb_count=$(echo "$orb_reply" | jq -r '.entities | length')
+orb_sum=$(echo "$orb_reply" | jq -r '[.entities[] | (.value // 0) * (.count // 1)] | add // 0')
+orb_values=$(echo "$orb_reply" | jq -c '[.entities[].value] | sort')
+orb_counts=$(echo "$orb_reply" | jq -c '[.entities[] | (.count // 1)] | sort')
+xp_at_census=$(xp_total)
+echo "  experience orbs after completion: count $orb_count, value*count sum $orb_sum, values $orb_values, counts $orb_counts"
+echo "  total experience at census: $xp_before -> $xp_at_census"
+xp_so_far=$((xp_at_census - xp_before))
+echo "  experience collected before census: $xp_so_far (player stood clear of the gate)"
+echo "$orb_values" | jq -e 'index(307) and index(149) and index(37)' >/dev/null \
+    || fail "the 500 award split tiers 307/149/37 are not all on the floor (values $orb_values)"
+echo "  award split present: 307+149+37+7 = 500; remaining orbs are completion-temp death xp (merged counts hide in the census sum $orb_sum)"
+# Collect every orb by teleporting onto its recorded position and dwelling,
+# re-censusing each round (orbs move while being collected), so the pickup
+# delta is exact instead of radius-dependent.
+for round in 1 2 3 4; do
+    orb_now=$(ctl entities 64 minecraft:experience_orb)
+    orb_n=$(echo "$orb_now" | jq -r '.entities | length')
+    echo "  collection round $round: $orb_n orbs on the floor"
+    [ "$orb_n" -eq 0 ] && break
+    echo "$orb_now" | jq -r '.entities[] | "\(.pos[0]) \(.pos[1]) \(.pos[2])"' \
+        | while read -r ox oy oz; do
+            ctl command "tp @s $ox $oy $oz" >/dev/null 2>&1 || true
+            ctl wait 15 >/dev/null
+        done
+    run_cmd "tp @s -6.5 100 -6.5"
+    ctl wait 30
+done
+orb_left=$(ctl entities 64 minecraft:experience_orb | jq -r '.entities | length')
+echo "  orbs left after collection: $orb_left"
+[ "$orb_left" -eq 0 ] || fail "$orb_left experience orbs remained after collection, so the pickup delta cannot be exact"
+xp_after=$(xp_total)
+echo "  total experience after pickup: $xp_before -> $xp_after"
+[ -n "$xp_after" ] || fail "xp query gave no balance after pickup"
+xp_delta=$((xp_after - xp_before))
+echo "  experience delta on pickup: $xp_delta (500 award + 75 completion-temp death xp of 10 = 1250 expected; wave-5 /kill deaths drop no xp at this pin, probed)"
+[ "$xp_delta" -eq 1250 ] || fail "pickup delta was $xp_delta, expected exactly 1250 (500 award + 750 temp death xp) with no orbs left"
+rods_after_completion=$rods_before_completion
+for _ in $(seq 1 40); do
+    ctl wait 5 >/dev/null
+    rods_after_completion=$(rod_total)
+    [ "$rods_after_completion" -gt "$rods_before_completion" ] && break
+done
+echo "  blaze rods after completion entity_loot (75 rolls): $rods_before_completion -> $rods_after_completion"
+[ "$rods_after_completion" -gt "$rods_before_completion" ] || fail "completion paid no blaze rods from its 75 entity_loot rolls"
+ctl wait 100
+blazes_done=$(mobs minecraft:blaze)
+echo "  blazes 100 ticks after completion: $blazes_done (gate complete, nothing new spawns)"
+[ "$blazes_done" -eq 0 ] || fail "the completed blaze gate left $blazes_done blazes standing"
+
+echo "== emerald gate for the persistence leg (the earlier gates timed out during the blaze waves) =="
+# Both emerald gates opened before the blaze phase exceed their 1000-tick wave
+# maximum during waves 3-5 and implode (measured: 0 zombies/spiders after the
+# relaunch). Open a fresh one so the persistence leg below still proves the
+# restore-and-pay path on a live gate.
+open_reply=$(ctl chat "/gateways open 0.5 100 6.5 gateways:emerald_grove" 2>&1 | tr -d '\n')
+echo "  /gateways open emerald_grove (fresh) -> $open_reply"
+case "$open_reply" in
+    *"Unknown"* | *"Incorrect argument"* | *"permission"*) fail "re-opening emerald_grove was refused: $open_reply" ;;
+esac
+zombies=0
+for _ in $(seq 1 60); do
+    ctl wait 5 >/dev/null
+    zombies=$(mobs minecraft:zombie)
+    [ "$zombies" -eq 5 ] && break
+done
+echo "  zombies from the fresh emerald gate: $zombies (jar wave 1 declares 5)"
+[ "$zombies" -eq 5 ] || fail "the fresh emerald gate spawned $zombies zombies, expected exactly 5"
 
 echo "== persistence: save, quit and relaunch the same world with no new click =="
 # Both gateways are written to the save (world_saved + the close). After the
@@ -507,4 +692,4 @@ echo "  fresh world after 250 ticks: zombies $fresh_zombies, hay $fresh_hay"
 [ "$fresh_zombies" -eq 0 ] || fail "a fresh world spawned $fresh_zombies zombies (a gateway leaked into it)"
 [ "$fresh_hay" -eq 0 ] || fail "a fresh world holds $fresh_hay hay blocks"
 
-echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, /gateways open opened a second gateway, the basic/blaze pearl crafted from its jar recipe opened a gateway whose waves spawned the jar's exact blaze counts and paid entity_loot on kill, all gateways survived a save-quit-relaunch with no new click and the restored wave paid exactly 16 hay blocks, and a fresh world held no gateway"
+echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, /gateways open opened a second gateway, the basic/blaze pearl crafted from its jar recipe opened a gateway driven to completion (waves of exactly 3/4/5/6/7 blazes after their jar setups, wave health readbacks 23.0 and 27.0, entity_loot on every wave kill, the 500 experience award picked up exact, the 75-roll completion loot paid, and a mid-wave-5 save-relaunch restoring all seven blazes with no click), all gateways survived a save-quit-relaunch with no new click and the restored wave paid exactly 16 hay blocks, and a fresh world held no gateway"

@@ -1,11 +1,11 @@
 # Gateways to Eternity — port notes
 
-> **Current state: the SDK package, version 0.2.4 (2026-12-15), at pin
-> `7ec3f5b`, with persistence and two carried gateways.** 0.2.3 persisted open
-> gateways across a reload; 0.2.4 adds the second definition,
-> `gateways:basic/blaze`, with its recipe, wave modifiers and entity-loot
-> rewards — see **"Second definition: basic/blaze (2026-12-15) — 0.2.4"** at
-> the end of this file. The retired
+> **Current state: the SDK package, version 0.2.5 (2026-12-15), at pin
+> `7ec3f5b`.** 0.2.4 carried the second definition `gateways:basic/blaze`
+> (recipe, waves 1-2 driven in game); 0.2.5 drives it to completion (waves
+> 3-5, experience, completion loot, mid-wave persistence) and fixes loot
+> temps leaking past a completed gate — see **"Blaze completion
+> (2026-12-15) — 0.2.5"** at the end of this file. The retired
 > `.hnmod` container is history; read
 > [`## Migration to the SDK format`](#migration-to-the-sdk-format-2026-11-18-sdk-0b14f8a)
 > at the end of this file for the file map, the helper→hook table, this port's own
@@ -939,5 +939,107 @@ after 340 with health readback 27.0 (×1.35 of 20), the wave-5 completion awards
 (75 rolls) drops blaze rods at the gateway — with `SELFTEST=1` inverting the wave-3 count
 failing EXIT:1 naming the observed count, and a save-relaunch mid-wave-5 proving the blaze
 gate also rides the persistence path.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Blaze completion (2026-12-15) — 0.2.5
+
+`basic/blaze` driven to completion in game: waves 3-5, the 500-xp award, the 75-roll
+completion loot, and a mid-wave-5 save-relaunch. The extension surfaced one product defect,
+fixed here: loot temps of a COMPLETING gate leaked alive (the gate closes the tick its
+completion loot spawns, discarding the per-gate cleanup list; upstream discards its temp
+entity after the rolls, `Reward.java`). Temps now live in a process-wide list, re-hurt each
+tick until their drops fall or a bounded attempt count discards them (`temps_step`, unit
+tested). **0.2.5**, **47,369 B**, sha256
+`43ebfa8fb45e308f4e618747e285bf56b20d83d78e01b4fcd94849066136efa5`, byte-identical ×2
+forwarded. Registry verified at the gate (0.2.5 unused). Nothing published.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+### Gate (`../_shared/evidence/gateways-blazecompletion/gate.log`)
+
+Semantics re-derived from the seconddefinition gate table + jar: wave 3 (200/800, 5 blazes,
+×1.20/+3/×1.20/kb+0.15/speed×1.10, loot 20), wave 4 (280/1000, 6, ×1.25/+5/×1.30/+0.15/×1.15,
+loot 25), wave 5 (340/1200, 7, ×1.35/+5/×1.50/+0.20/×1.15 → health 27.0, experience 500),
+completion loot 75. `xp query points` at this pin is the current level's remainder, not the
+total (measured: +500 points reads level 19 + 7 points), so totals are reconstructed from
+levels+points; `/kill` and `/damage` mob deaths drop no xp orbs at this pin (measured probe,
+kept in the evidence dir), so the only orbs in play after the wave-5 kill are the 500 award
+(split tiers 307/149/37/7) and completion-temp death xp. Landed engine cited in the gate log
+(`runtime.rs` completion branches, `support.rs` temp-hurt loot + `ensure_loaded`); the only
+product change is the temp-leak fix above. No per-part blockers beyond the carried
+`blocked(apothic_attributes:projectile_damage)`.
+
+### Ladder (Tier R forwarded first; released launcher 0.2.110 primary, forwarded build EXIT:7 logged)
+
+| Step | Route | Result | Evidence |
+|---|---|---|---|
+| tests | forwarded | 40 passed (39 baseline intact + temps_step rule) | `../_shared/evidence/gateways-blazecompletion/sdk-test-tempfix.log` |
+| clippy / fmt | forwarded | clean (formatted locally after remote pull-back races, verified forwarded) | `sdk-test-tempfix.log`, `sdk-buildH-check-fits.log` |
+| build x2 | forwarded | 47,369 B sha256 `43ebfa8f…36efa5` both, byte-identical | `sdk-buildG.log`, `sdk-buildH-check-fits.log` |
+| check / fits / verify | forwarded / local | `gateways 0.2.5 (native-mod, format native-1/7ec3f5b…/e59da90…, for 26.3)`; `7ec3f5b made for`; 1/1 verified | `sdk-buildH-check-fits.log`, `sdk-verify2.log` |
+| game build | forwarded EXIT:7 → scoped-local released 0.2.110 | `native-7ec3f5b-56a5dbd31096`, EXIT:0 | `launcher-build-forwarded.log`, `launcher-build-final.log` |
+| e2e default | forwarded attempt EXIT:1 → scoped-local released game | PASS EXIT:0, all legs below | `../_shared/evidence/gateways/e2e-default.log` |
+| e2e selftest | scoped-local | FAIL EXIT:1 at the wave-3 count inversion | `../_shared/evidence/gateways/e2e-selftest.log` |
+| e2e control | scoped-local, no-package game | FAIL EXIT:1 Unknown item | `../_shared/evidence/gateways/e2e-control.log` |
+
+### In-game proof (parsed exact, same run)
+
+Waves 1-2 as before (3/4 blazes, health 23.0, rods 0->7->12). Wave 3: `0` blazes at 170 setup
+ticks, then exactly **5** after 200; rods 12->20 (20 rolls). Wave 4: 0 at 260, exactly **6**
+after 280; rods 20->35 (25 rolls). Wave 5: 0 at 320, exactly **7** after 340; first blaze
+`health 27.0` parsed (×1.35). Mid-wave-5 save-relaunch: `blazes after relaunch: 7`, no click.
+Experience: stray orbs cleared to 0; total before kill 102 (levels+points reconstructed);
+census after completion shows the award split **307/149/37 present** (=500 with the 7) among
+53 orbs; iterative collection to zero orbs; total after pickup 1352 — **delta exactly 1250**
+(500 award + 75 completion-temp death xp of 10; wave-5 `/kill` deaths drop none, probed).
+Completion loot: rods `35 -> 72` from 75 rolls; `blazes 100 ticks after completion: 0`.
+Emerald persistence rides again (a fresh emerald gate is opened for it: the originals timed
+out their 1000-tick waves during the blaze phase — measured, logged in game): restored wave
+pays hay `4 -> 20` (+16 exact); fresh world zombies 0, hay 0. SELFTEST=1 failed EXIT:1:
+`basic/blaze wave 3 spawned 5 blazes (the jar declares 5)…`. Three measured harness/code
+defects were fixed on the way (xp points semantics, orb collection by census rounds, and the
+temp leak above); probes kept in the evidence dir.
+
+### Coverage (delta)
+
+| Family | Status |
+|---|---|
+| basic/blaze waves 3-5 counts/setups/health 27.0, wave loot 20/25 | tested |
+| wave-5 experience 500 (award split on floor + exact pickup delta) | tested |
+| completion entity_loot 75 rolls at the gateway | tested (rods 35->72) |
+| mid-wave-5 persistence (blaze gate restored, 7 blazes, no click) | tested |
+| loot temps of a completing gate (leak fix) | tested (0 blazes standing after completion; temps_step unit-tested) |
+| everything 0.2.4 tested | tested — same run, PASS + EXIT:0 |
+| basic/slime, basic/enderman, overworldian/hellish/endless defs, apothic modifier, failures/explosions, lives, gateway entity/renderer, pearl tooltip/size models | not ported / blocked as recorded before |
+
+### Changelog (0.2.5)
+
+> **0.2.5 — basic/blaze driven to completion.** All five blaze waves are now proven in game:
+> exactly 3/4/5/6/7 blazes after their jar setup times, wave health readbacks at the jar
+> multipliers (23.0 and 27.0), entity-loot on every wave kill, the 500 experience award
+> picked up exact, and the 75-roll completion loot at the gateway — plus a mid-wave-5
+> save-relaunch restoring all seven blazes with no new click. Also fixed: completion loot
+> temps could survive their hurt and leak standing at a finished gateway; they are now
+> re-hurt until their drops fall, then discarded, as upstream discards its temp entity.
+
+### Gaps left after this slice
+
+Basic/slime and basic/enderman (per-entity NBT/effects/finalize_spawn); overworldian_nights,
+hellish_fortress, endless/blaze; the apothic projectile-damage modifier (unregistered
+attribute); failure explosions and lives; the gateway entity itself (portal, boss bar,
+particles, sound); pearl tooltip/size models; JEI/Jade/stats/advancements.
+
+### Next slice
+
+**Basic/slime gate: the Size-NBT wave entities.** Gap line: coverage above (slime unported).
+First step is the gate, not the code: inventory `basic/slime.json` exact fields (per-entity
+`nbt.Size` 1/3 with `finalize_spawn: false`, wave-3 named acidic_slime with apothic
+armor_shred/fire_damage modifiers, entity_loot with `nbt.Size: 0` reward entities) and measure
+the pin route at 7ec3f5b — `host.summon` already takes an NBT compound, so Size may ride
+there today; the assertion is then slime counts exact per wave (`ctl entities` kinds/counts,
+Size via entity NBT readout if the reply carries it, else stated limit) with
+`SELFTEST=1` inverting the wave-1 count, emerald+blaze legs green same run. If summon NBT
+cannot carry Size at this pin, it closes `blocked(summon NBT Size)` precise instead.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
