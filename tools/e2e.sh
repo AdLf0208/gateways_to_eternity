@@ -20,9 +20,16 @@
 #      second one.
 #   9. a world save is not a world close: the open gateway keeps running (the record
 #      is bound to the world's epoch and cleared only on `world_lifecycle`'s close).
+#  10. persistence: `ctl save`, quit and relaunch the SAME world with no new
+#      click: the gateways written to the save are restored, and killing the
+#      restored second gateway's five zombies pays its wave reward (+16 hay)
+#      - the payment, not the zombies' mere existence as saved entities, is
+#      what proves the restore (a game that forgot the gates pays nothing).
+#  11. a fresh world holds no gateway: no zombies spawn and no hay appears.
 #
-# SELFTEST=1 inverts step 6's assertion (it expects no reward), so the run MUST
-# end `FAIL:` and exit non-zero - the proof that the assertion can fail.
+# SELFTEST=1 inverts step 10's assertion (it expects the restored gateway NOT
+# to pay), so the run MUST end `FAIL:` naming the payment it observed and exit
+# non-zero - the proof that the persistence assertion can fail.
 #
 # GAME must be a game the launcher built WITH this package: a native `.hmod`
 # cannot load on an unmodified game, so the retired `.hnmod`/`--dev-mod` shape is
@@ -249,12 +256,6 @@ hay_alive=$(hay_total)
 echo "  hay with the five zombies alive: $hay_before -> $hay_alive"
 [ "$hay_alive" -eq "$hay_before" ] || fail "a wave with living mobs paid out"
 
-if [ "$SELFTEST" = 1 ]; then
-    # The inverted assertion: this run expects the wave NOT to pay, so it must
-    # fail once it does. It proves the reward assertion below is not vacuous.
-    echo "== SELFTEST: the inverted expectation (no reward) =="
-fi
-
 echo "== the five zombies die: wave 1 completes and pays 16 hay blocks =="
 ctl command "kill @e[type=minecraft:zombie]" >/dev/null || fail "cannot kill the wave"
 # The wave's reward stacks drip out of the queue (`getDropCount`: three per fourth tick), so
@@ -267,11 +268,6 @@ for _ in $(seq 1 24); do
     [ "$hay_after" -ge $((hay_before + 16)) ] && break
 done
 echo "  hay after the wave: $hay_before -> $hay_after (floor+bag)"
-if [ "$SELFTEST" = 1 ]; then
-    [ "$hay_after" -eq "$hay_before" ] \
-        || fail "SELFTEST: the wave paid $((hay_after - hay_before)) hay blocks, and the inverted expectation said it would not"
-    fail "SELFTEST: the inverted expectation held (no reward), so the run is invalid"
-fi
 [ "$hay_after" -eq $((hay_before + 16)) ] \
     || fail "the wave paid $((hay_after - hay_before)) hay blocks, expected 16"
 
@@ -310,4 +306,68 @@ echo "  zombies after the command's setup: $(mobs minecraft:zombie), spiders: $(
 [ "$(mobs minecraft:zombie)" -eq 5 ] || fail "/gateways open did not open a gateway (zombies: $(mobs minecraft:zombie))"
 [ "$(mobs minecraft:spider)" -eq 5 ] || fail "the first gateway's wave 2 was disturbed"
 
-echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, and /gateways open opened a second gateway"
+echo "== persistence: save, quit and relaunch the same world with no new click =="
+# Both gateways are written to the save (world_saved + the close). After the
+# relaunch there is no gate in memory until the port restores them; the
+# zombies and spiders below exist as saved entities either way, so existence
+# proves nothing - the restored second gateway PAYING its wave reward when
+# its zombies die is the assertion (a game that forgot the gates pays 0).
+hay_before_relaunch=$(hay_total)
+echo "  hay before the save: $hay_before_relaunch"
+save_reply=$(ctl save 2>&1 | tr -d '\n')
+echo "  save before relaunch: $save_reply"
+case "$save_reply" in
+    *"ok"*) ;;
+    *) echo "  (save reply carried no ok; continuing to quit, which saves on close)" ;;
+esac
+ctl quit >/dev/null 2>&1 || true
+sleep 6
+rm -f "$SOCK"
+launch "$WORLD" "$GAME"
+ctl wait 20
+dimension=$(ctl state | jq -r '.dimension')
+echo "  dimension after relaunch: $dimension"
+[ "$dimension" = "minecraft:the_end" ] || fail "the player relaunched in $dimension, not The End"
+run_cmd "tp @s 0.5 100 2.5"
+ctl wait 40
+echo "  zombies after relaunch (saved entities): $(mobs minecraft:zombie), spiders: $(mobs minecraft:spider)"
+# The baseline is the pre-save total: a restored gate whose mobs did not
+# resolve completes its wave on the first ticks and pays before any
+# post-relaunch reading could serve as a baseline.
+ctl command "kill @e[type=minecraft:zombie]" >/dev/null || fail "cannot kill the restored wave"
+hay_relaunch=$hay_before_relaunch
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    hay_relaunch=$(hay_total)
+    [ "$hay_relaunch" -ge $((hay_before_relaunch + 16)) ] && break
+done
+echo "  hay after the restored wave: $hay_before_relaunch -> $hay_relaunch (floor+bag)"
+if [ "$SELFTEST" = 1 ]; then
+    # The inverted expectation: the restored gateway must NOT pay. It pays, so
+    # this run fails naming the observed payment - the persistence assertion
+    # can fail.
+    [ "$hay_relaunch" -eq "$hay_before_relaunch" ] \
+        || fail "SELFTEST: the restored gateway paid $((hay_relaunch - hay_before_relaunch)) hay blocks after relaunch, and the inverted expectation said it would not"
+    fail "SELFTEST: the inverted expectation held (no payment after relaunch), so the run is invalid"
+fi
+[ "$hay_relaunch" -eq $((hay_before_relaunch + 16)) ] \
+    || fail "the restored gateway paid $((hay_relaunch - hay_before_relaunch)) hay blocks after relaunch, expected 16 (no payment means the save did not restore it)"
+
+echo "== fresh world: no gateway was ever opened here =="
+ctl quit >/dev/null 2>&1 || true
+sleep 6
+rm -f "$SOCK"
+launch "GatewaysFresh" "$GAME"
+run_cmd "gamerule spawn_monsters false"
+run_cmd "gamerule spawn_mobs false"
+run_cmd "kill @e[type=!minecraft:player]"
+ctl wait 10
+ctl command "clear @s" >/dev/null
+ctl wait 250
+fresh_zombies=$(mobs minecraft:zombie)
+fresh_hay=$(hay_total)
+echo "  fresh world after 250 ticks: zombies $fresh_zombies, hay $fresh_hay"
+[ "$fresh_zombies" -eq 0 ] || fail "a fresh world spawned $fresh_zombies zombies (a gateway leaked into it)"
+[ "$fresh_hay" -eq 0 ] || fail "a fresh world holds $fresh_hay hay blocks"
+
+echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, /gateways open opened a second gateway, both gateways survived a save-quit-relaunch with no new click and the restored wave paid exactly 16 hay blocks, and a fresh world held no gateway"

@@ -332,6 +332,44 @@ impl Gate {
         self.queued.len()
     }
 
+    /// The queued reward stacks still waiting to drop, in drip order.
+    #[must_use]
+    pub fn queued_items(&self) -> Vec<(&'static str, u32)> {
+        self.queued.iter().copied().collect()
+    }
+
+    /// Ticks since the gateway opened (`age`), for a save snapshot.
+    #[must_use]
+    pub fn snapshot_age(&self) -> u64 {
+        self.age
+    }
+
+    /// The savable state of this gate (`GatewayEntity.addAdditionalSaveData`),
+    /// with the UUIDs of its tracked mobs beside it. A finished gate has none.
+    #[must_use]
+    pub fn snapshot(&self, mob_uuids: impl IntoIterator<Item = u128>) -> Option<SavedGate> {
+        if self.finished {
+            return None;
+        }
+        Some(SavedGate {
+            id: self.def.id.to_string(),
+            dimension: self.dimension.clone(),
+            pos: self.pos,
+            summoner: self.summoner,
+            age: self.age,
+            wave: self.wave,
+            active: self.active,
+            ticks_active: self.ticks_active,
+            nearby_timer: self.nearby_timer,
+            mobs: mob_uuids.into_iter().collect(),
+            queued: self
+                .queued
+                .iter()
+                .map(|(item, count)| (item.to_string(), *count))
+                .collect(),
+        })
+    }
+
     /// The ids the glue spawned for this wave.
     pub fn add_spawned(&mut self, ids: impl IntoIterator<Item = u32>) {
         self.tracked.extend(ids);
@@ -566,6 +604,221 @@ pub fn split_stack(item: &'static str, count: u32) -> Vec<(&'static str, u32)> {
         out.push((item, left));
     }
     out
+}
+
+/// One open gateway's savable state: the fields upstream's
+/// `GatewayEntity.addAdditionalSaveData` writes, as this port's record holds
+/// them (its position and dimension included, because a record is not saved
+/// with a chunk), plus the gate's age. `lives` is upstream's too, but this
+/// port carries infinite lives already, so it is not stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedGate {
+    /// The gateway definition id (`gate` upstream).
+    pub id: String,
+    /// The dimension the gate stands in.
+    pub dimension: String,
+    /// The gate's feet.
+    pub pos: [f64; 3],
+    /// The summoning player's UUID (`summoner` upstream).
+    pub summoner: u128,
+    /// Ticks since the gateway opened.
+    pub age: u64,
+    /// Index of the wave being fought.
+    pub wave: usize,
+    /// Whether that wave's mobs are spawned and being fought.
+    pub active: bool,
+    /// Ticks in the current wave stage (setup or fight).
+    pub ticks_active: u32,
+    /// Ticks left before the no-nearby-player grace fails the gate.
+    pub nearby_timer: u32,
+    /// UUIDs of the wave mobs being fought (`wave_entities` upstream); raw
+    /// entity ids do not survive a reload, UUIDs do.
+    pub mobs: Vec<u128>,
+    /// Reward stacks still waiting to drop (`queued_stacks` upstream), split
+    /// as queued.
+    pub queued: Vec<(String, u32)>,
+}
+
+/// The save file's first line and format version.
+pub const SAVE_HEADER: &str = "gateways-save 1";
+
+/// The whole save file for `gates`: the header, then one line per gate.
+/// Positions travel as hex bit patterns, so they round-trip exactly.
+#[must_use]
+pub fn encode_save(gates: &[SavedGate]) -> String {
+    let mut out = String::from(SAVE_HEADER);
+    out.push('\n');
+    for gate in gates {
+        let mut line = String::from("gate");
+        line.push(' ');
+        line.push_str(&gate.id);
+        line.push(' ');
+        line.push_str(&gate.dimension);
+        for axis in gate.pos {
+            line.push(' ');
+            line.push_str(&format!("{:016x}", axis.to_bits()));
+        }
+        line.push_str(&format!(
+            " {} {} {} {} {} {} {} {}",
+            gate.summoner,
+            gate.age,
+            gate.wave,
+            u8::from(gate.active),
+            gate.ticks_active,
+            gate.nearby_timer,
+            join_numbers(&gate.mobs),
+            join_queued(&gate.queued),
+        ));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn join_numbers(values: &[u128]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn join_queued(values: &[(String, u32)]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values
+            .iter()
+            .map(|(item, count)| format!("{item}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// Parse a save file. `None` refuses the WHOLE file: a bad header, an unknown
+/// version, or any malformed line (a partial write must never restore half a
+/// gate). A well-formed line naming an unknown gate still parses; skipping it
+/// is [`restore_gate`]'s call, as upstream removes an invalid gate.
+#[must_use]
+pub fn decode_save(text: &str) -> Option<Vec<SavedGate>> {
+    let mut lines = text.lines();
+    if lines.next()? != SAVE_HEADER {
+        return None;
+    }
+    let mut gates = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        gates.push(decode_gate(line)?);
+    }
+    Some(gates)
+}
+
+fn decode_gate(line: &str) -> Option<SavedGate> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 14 || fields[0] != "gate" {
+        return None;
+    }
+    let pos = [
+        decode_coord(fields[3])?,
+        decode_coord(fields[4])?,
+        decode_coord(fields[5])?,
+    ];
+    let mobs = if fields[12] == "-" {
+        Vec::new()
+    } else {
+        fields[12]
+            .split(',')
+            .map(|part| part.parse::<u128>().ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    let queued = if fields[13] == "-" {
+        Vec::new()
+    } else {
+        let mut stacks = Vec::new();
+        for part in fields[13].split(',') {
+            // The count hangs off the LAST colon: the item id itself is
+            // namespaced (`minecraft:hay_block:4`).
+            let (item, count) = part.rsplit_once(':')?;
+            let count: u32 = count.parse().ok()?;
+            if count == 0 || item.is_empty() {
+                return None;
+            }
+            stacks.push((item.to_string(), count));
+        }
+        stacks
+    };
+    Some(SavedGate {
+        id: fields[1].to_string(),
+        dimension: fields[2].to_string(),
+        pos,
+        summoner: fields[6].parse().ok()?,
+        age: fields[7].parse().ok()?,
+        wave: fields[8].parse().ok()?,
+        active: match fields[9] {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+        ticks_active: fields[10].parse().ok()?,
+        nearby_timer: fields[11].parse().ok()?,
+        mobs,
+        queued,
+    })
+}
+
+fn decode_coord(text: &str) -> Option<f64> {
+    let value = f64::from_bits(u64::from_str_radix(text, 16).ok()?);
+    value.is_finite().then_some(value)
+}
+
+/// Rebuild a gate from its saved state, with its wave mobs' UUIDs still
+/// unresolved beside it. `None` skips the gate: an unknown definition, a wave
+/// index past its waves, or a queued stack the definition never pays
+/// (upstream removes an invalid gate rather than resuming it).
+#[must_use]
+pub fn restore_gate(saved: &SavedGate) -> Option<(Gate, Vec<u128>)> {
+    let def = gateway(&saved.id)?;
+    if saved.wave > def.waves.len() {
+        return None;
+    }
+    let pays = |item: &str| {
+        def.waves
+            .iter()
+            .flat_map(|wave| &wave.rewards)
+            .chain(&def.rewards)
+            .any(|reward| matches!(reward, Reward::Stack { item: paid, .. } if *paid == item))
+    };
+    let mut queued = VecDeque::new();
+    for (item, count) in &saved.queued {
+        if !pays(item) {
+            return None;
+        }
+        // The validated name is the definition's own static string.
+        let known = def
+            .waves
+            .iter()
+            .flat_map(|wave| &wave.rewards)
+            .chain(&def.rewards)
+            .find_map(|reward| match reward {
+                Reward::Stack { item: paid, .. } if *paid == item.as_str() => Some(*paid),
+                _ => None,
+            })?;
+        queued.push_back((known, *count));
+    }
+    let mut gate = Gate::new(def, &saved.dimension, saved.pos, saved.summoner);
+    gate.age = saved.age;
+    gate.wave = saved.wave;
+    gate.active = saved.active;
+    gate.ticks_active = saved.ticks_active;
+    gate.nearby_timer = saved.nearby_timer;
+    gate.queued = queued;
+    Some((gate, saved.mobs.clone()))
 }
 
 /// The carried gateway for `id`, or `None` for an id this slice does not carry.
@@ -1335,5 +1588,103 @@ mod tests {
             size,
             0.0
         ));
+    }
+
+    /// A gate mid-wave-2 with queued rewards, the state a save must carry.
+    fn mid_wave_gate() -> Gate {
+        let mut gate = gate();
+        gate.age = 999;
+        gate.wave = 1;
+        gate.active = true;
+        gate.ticks_active = 37;
+        gate.nearby_timer = 123;
+        gate.queued
+            .push_back(("minecraft:hay_block", 4));
+        gate.queued.push_back(("minecraft:cactus", 4));
+        gate
+    }
+
+    #[test]
+    fn a_saved_gate_round_trips_every_field() {
+        let saved = mid_wave_gate()
+            .snapshot([11, 22])
+            .expect("an open gate snapshots");
+        let text = encode_save(std::slice::from_ref(&saved));
+        let decoded = decode_save(&text).expect("our own file decodes");
+        assert_eq!(decoded.len(), 1);
+        let (restored, pending) = restore_gate(&decoded[0]).expect("the gate restores");
+        assert_eq!(restored.def().id, EMERALD_GROVE);
+        assert_eq!(restored.dimension(), "minecraft:overworld");
+        assert_eq!(restored.pos(), [0.5, 100.0, 0.5]);
+        assert_eq!(restored.summoner(), 7);
+        assert_eq!(restored.snapshot_age(), 999);
+        assert_eq!(restored.wave, 1);
+        assert!(restored.active);
+        assert_eq!(restored.ticks_active, 37);
+        assert_eq!(restored.nearby_timer, 123);
+        assert_eq!(
+            restored.queued_items(),
+            [("minecraft:hay_block", 4), ("minecraft:cactus", 4)]
+        );
+        assert_eq!(pending, [11, 22], "mob UUIDs come back unresolved");
+        assert!(!restored.is_finished());
+    }
+
+    #[test]
+    fn a_finished_gate_has_no_snapshot() {
+        let mut gate = gate();
+        gate.finished = true;
+        assert!(gate.snapshot([]).is_none(), "closed gates are not saved");
+    }
+
+    #[test]
+    fn an_unknown_save_version_is_refused_wholesale() {
+        let saved = mid_wave_gate().snapshot([]).expect("snapshots");
+        let text = encode_save(std::slice::from_ref(&saved)).replace("gateways-save 1", "gateways-save 2");
+        assert!(decode_save(&text).is_none(), "version 2 refuses the file");
+        assert!(decode_save("not a save file\n").is_none());
+        assert!(decode_save("").is_none());
+    }
+
+    #[test]
+    fn a_partial_or_corrupt_line_refuses_the_whole_file() {
+        let saved = mid_wave_gate().snapshot([]).expect("snapshots");
+        let text = encode_save(std::slice::from_ref(&saved));
+        let cut = text[..text.len() - 5].to_string() + "\n";
+        assert!(decode_save(&cut).is_none(), "a truncated line refuses all");
+        let garbled = text.replace(" 37 ", " xx ");
+        assert!(decode_save(&garbled).is_none(), "a bad number refuses all");
+    }
+
+    #[test]
+    fn a_header_only_save_restores_no_gates() {
+        let decoded = decode_save("gateways-save 1\n").expect("a bare header decodes");
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_gate_or_wave_is_skipped_not_fatal() {
+        let mut saved = mid_wave_gate().snapshot([]).expect("snapshots");
+        let alien = SavedGate {
+            id: "gateways:basic/blaze".to_string(),
+            ..saved.clone()
+        };
+        let mut bad_wave = saved.clone();
+        bad_wave.wave = 99;
+        let text = encode_save(&[alien, bad_wave, saved.clone()]);
+        let decoded = decode_save(&text).expect("the file itself is well-formed");
+        assert_eq!(decoded.len(), 3);
+        assert!(restore_gate(&decoded[0]).is_none(), "unknown gate skipped");
+        assert!(restore_gate(&decoded[1]).is_none(), "wave past the end skipped");
+        assert!(restore_gate(&decoded[2]).is_some(), "the valid gate restores");
+        saved.wave = 0;
+        let _ = saved;
+    }
+
+    #[test]
+    fn a_queued_item_the_def_never_pays_is_skipped() {
+        let mut saved = mid_wave_gate().snapshot([]).expect("snapshots");
+        saved.queued = vec![("minecraft:bedrock".to_string(), 4)];
+        assert!(restore_gate(&saved).is_none());
     }
 }

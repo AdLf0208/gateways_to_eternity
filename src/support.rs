@@ -10,22 +10,30 @@
 //! Upstream keeps each gateway in a `NormalGatewayEntity` that ticks itself. An SDK
 //! mod cannot give a content entity type a tick body, so an open gateway is a record
 //! here ([`Live`]), driven once per level tick from `level_tick_post` and started by
-//! the pearl's item Part (`use_on`) or by `/gateways open`. The record is memory
-//! only: a world reload closes every gateway (a recorded gap in `notes.md`).
+//! the pearl's item Part (`use_on`) or by `/gateways open`. The record is saved with
+//! the world (`world_saved` and world close write it through
+//! `ServerHost::world_data_files`; the first tick of a new world's epoch reads it
+//! back and re-resolves its wave mobs by UUID, as upstream re-resolves its
+//! `unresolvedWaveEntities`).
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mod_api::{
-    Command, CommandArgument, CommandArgumentValue, Compound, Flow, Host, HostSide,
-    HostTransaction, Identifier, InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack,
-    LevelRef, LevelTickPostEvent, PermissionLevel, Registrar, RemovalReason, RunModCommandEvent,
-    ServerHost, Tag, Text, UseOnEvent, WorldEpoch, WorldLifecycleEvent, WorldPhase,
+    Command, CommandArgument, CommandArgumentValue, Compound, ConfigPath, EntityUuid, Flow, Host,
+    HostSide, HostTransaction, Identifier, InteractionResult, ItemPart, ItemPlace, ItemResource,
+    ItemStack, LevelRef, LevelTickPostEvent, PermissionLevel, Registrar, RemovalReason,
+    RunModCommandEvent, ServerHost, Tag, Text, UseOnEvent, WorldEpoch, WorldLifecycleEvent,
+    WorldPhase,
 };
 
 use crate::runtime::{self, Effect, GATEWAY_KEY, Gate, Probe, Rng, TickView, XorShift};
 
 /// The pearl item (`GatewayObjects.GATE_PEARL`); the Part is attached to it alone.
 pub const PEARL: &str = "gateways:gate_pearl";
+
+/// The per-save file the open gateways are written to (in the save's
+/// `horizon-mod-data/gateways/` folder, through `world_data_files`).
+pub const SAVE_FILE: &str = "gateways.txt";
 
 /// The component the pearl's recipe writes, and the key inside it that names the
 /// gateway (upstream's `gateways:gateway` data component).
@@ -89,6 +97,16 @@ struct Live {
     world: WorldEpoch,
     gate: Gate,
     rng: XorShift,
+    /// Wave-mob UUIDs restored from a save whose entities have not resolved
+    /// yet (upstream's `unresolvedWaveEntities`): retried every tick of the
+    /// gate's dimension, because an unloaded chunk's mob is `None` today and
+    /// loaded tomorrow.
+    pending: Vec<u128>,
+    /// `(entity id, UUID)` for each tracked wave mob, captured when the mob
+    /// spawns or resolves — in a level tick, where the entity reads work. At
+    /// save time there is no level in place, so the UUIDs a snapshot carries
+    /// (`wave_entities` upstream) must already be recorded here.
+    mob_uuids: Vec<(u32, u128)>,
 }
 
 /// The gateways open in this process. `Hooks` is `Send + Sync` and the record is
@@ -121,17 +139,101 @@ fn close_all(live: &mut Vec<Live>) -> usize {
     dropped
 }
 
-/// A world closed (or failed to open): forget every gateway. Nothing persists, so this is
-/// also the end of the slice's memory-only record, and the next open starts from zero.
-pub fn world_lifecycle(_host: &mut dyn ServerHost, event: &mut WorldLifecycleEvent<'_>) {
+/// A world closed (or failed to open): write the open gateways into the
+/// closing save, then forget every gateway, so no handle it handed out is
+/// resolved in the next world's epoch. A failed open has no save to write to.
+pub fn world_lifecycle(host: &mut dyn ServerHost, event: &mut WorldLifecycleEvent<'_>) {
     match event.phase {
-        WorldPhase::WorldCloseFinal
-        | WorldPhase::WorldCloseFailed
-        | WorldPhase::WorldOpenFailed => {
+        WorldPhase::WorldCloseFinal | WorldPhase::WorldCloseFailed => {
+            save_gates(host);
+            let _ = close_all(&mut live());
+        }
+        WorldPhase::WorldOpenFailed => {
             let _ = close_all(&mut live());
         }
         // `WorldPhase` is non-exhaustive: a phase this pin adds later needs no handling here.
         _ => {}
+    }
+}
+
+/// The world was saved: the open gateways go into the save beside it, so a
+/// reload restores them (<code>GatewayEntity.addAdditionalSaveData</code>'s
+/// job, done for a record instead of an entity).
+pub fn world_saved(host: &mut dyn ServerHost) {
+    save_gates(host);
+}
+
+/// Write every open gate's snapshot to the save's own data file. A gate's
+/// tracked mobs travel by UUID (`wave_entities` upstream): raw ids mean
+/// nothing in the next epoch.
+fn save_gates(host: &mut dyn ServerHost) {
+    let saved: Vec<runtime::SavedGate> = {
+        let guard = live();
+        guard
+            .iter()
+            .filter_map(|open| {
+                // Recorded at spawn/resolve time: at save time no level is in
+                // place for an entity read to resolve against.
+                let mut uuids: Vec<u128> =
+                    open.mob_uuids.iter().map(|(_, uuid)| *uuid).collect();
+                uuids.extend_from_slice(&open.pending);
+                open.gate.snapshot(uuids)
+            })
+            .collect()
+    };
+    let text = runtime::encode_save(&saved);
+    if let Ok(path) = ConfigPath::new(SAVE_FILE) {
+        let _ = host.world_data_files().write(&path, text.as_bytes());
+    }
+}
+
+/// The epoch whose save file has been read into [`live`], if any. A new epoch
+/// (a reload, or the next save in this process) reads its own file once.
+fn loaded_epoch() -> &'static Mutex<Option<WorldEpoch>> {
+    static LOADED: Mutex<Option<WorldEpoch>> = Mutex::new(None);
+    &LOADED
+}
+
+/// Read this epoch's save file into the live list, once per epoch. A missing
+/// file (a fresh world), an unreadable one, or a refused decode restores
+/// nothing — and is not retried this epoch, so a corrupt file fails closed
+/// instead of being re-read every tick.
+fn ensure_loaded(host: &dyn ServerHost, epoch: WorldEpoch) {
+    {
+        let mut slot = loaded_epoch()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *slot == Some(epoch) {
+            return;
+        }
+        *slot = Some(epoch);
+    }
+    let Ok(path) = ConfigPath::new(SAVE_FILE) else {
+        return;
+    };
+    let Ok(bytes) = host.world_data_files().read(&path) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    let Some(saved) = runtime::decode_save(&text) else {
+        return;
+    };
+    let mut guard = live();
+    for saved_gate in &saved {
+        let Some((gate, pending)) = runtime::restore_gate(saved_gate) else {
+            continue;
+        };
+        let pos = gate.pos();
+        let seed = pos[0].to_bits() ^ (pos[2].to_bits() << 32) ^ gate.summoner() as u64;
+        guard.push(Live {
+            world: epoch,
+            gate,
+            rng: XorShift::seeded(seed),
+            pending,
+            mob_uuids: Vec::new(),
+        });
     }
 }
 
@@ -298,6 +400,8 @@ fn open_at(
         world: level.epoch(),
         gate: Gate::new(def, dimension, pos, summoner),
         rng: XorShift::seeded(seed),
+        pending: Vec::new(),
+        mob_uuids: Vec::new(),
     });
     Ok(())
 }
@@ -320,6 +424,9 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
     };
     let world = level.epoch();
     let dimension = dimension.as_str();
+    // The first tick of a new epoch restores this save's gateways before
+    // anything asks whether any are open.
+    ensure_loaded(host, world);
     let mut guard = live();
     if guard.is_empty() {
         return;
@@ -344,6 +451,27 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
                     .is_some_and(|pos| distance_sq(pos, gate_pos) <= leash_sq)
             })
         });
+        // Restored wave mobs resolve by UUID in the level in place, as
+        // upstream re-resolves `unresolvedWaveEntities` when they load.
+        if !guard[index].pending.is_empty() {
+            let mut pending = Vec::new();
+            let mut resolved_pairs = Vec::new();
+            for uuid in guard[index].pending.drain(..) {
+                match host.entity_by_uuid(EntityUuid(uuid)) {
+                    Some(entity) => resolved_pairs.push((entity.id(), uuid)),
+                    None => pending.push(uuid),
+                }
+            }
+            guard[index].pending = pending;
+            if !resolved_pairs.is_empty() {
+                for (id, uuid) in &resolved_pairs {
+                    guard[index].mob_uuids.push((*id, *uuid));
+                }
+                guard[index]
+                    .gate
+                    .add_spawned(resolved_pairs.iter().map(|(id, _)| *id));
+            }
+        }
         let effects = {
             let distance = |id: u32| {
                 host.entity(id)
@@ -373,8 +501,20 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
             );
         }
         if !spawned.is_empty() {
+            // Record each new mob's UUID now, in the level tick: a later
+            // save has no level in place to read it back from.
+            for id in &spawned {
+                if let Some(uuid) = host.entity(*id).and_then(|entity| entity.uuid(host)) {
+                    guard[index].mob_uuids.push((*id, uuid));
+                }
+            }
             guard[index].gate.add_spawned(spawned);
         }
+        // Forget the UUIDs of mobs the tick just pruned as gone.
+        let tracked = guard[index].gate.tracked().to_vec();
+        guard[index]
+            .mob_uuids
+            .retain(|(id, _)| tracked.contains(id));
         if guard[index].gate.is_finished() {
             closed.push(index);
         }
@@ -622,6 +762,8 @@ mod tests {
             world: WorldEpoch::new(world),
             gate: Gate::new(def, dimension, [0.5, 100.0, 0.5], summoner),
             rng: XorShift::seeded(1),
+            pending: Vec::new(),
+            mob_uuids: Vec::new(),
         }
     }
 

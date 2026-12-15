@@ -28,7 +28,7 @@ pub mod support;
 
 use mod_api::{
     self, Flow, Hooks, HostSide, LevelTickPostEvent, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, WorldLifecycleEvent,
+    RegistrationContext, RunModCommandEvent, ServerHost, WorldLifecycleEvent, WorldSavedEvent,
 };
 
 /// The mod keeps no state of its own: the open gateways live in `support`'s list, so
@@ -68,5 +68,11 @@ impl Hooks for Mod {
     /// ever resolved in the next world's epoch.
     fn world_lifecycle(&self, host: &mut dyn ServerHost, event: &mut WorldLifecycleEvent<'_>) {
         support::world_lifecycle(host, event);
+    }
+
+    /// The world was saved: write the open gateways into the save, so a reload
+    /// restores them (their wave mobs by UUID).
+    fn world_saved(&self, host: &mut dyn ServerHost, _event: &mut WorldSavedEvent) {
+        support::world_saved(host);
     }
 }

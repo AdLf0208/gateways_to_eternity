@@ -1,10 +1,11 @@
 # Gateways to Eternity — port notes
 
-> **Current state: the SDK package, version 0.2.2 (2026-12-15), recut at pin
-> `7ec3f5b`.** 0.2.1 was the PR #1266 review fix with its first in-game run; 0.2.2 is
-> the same package re-cut from retired pin `0b14f8a` to `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`
-> with the full in-game scenario re-proven on the new bytes — see
-> **"Recut to 7ec3f5b (2026-12-15) — 0.2.2"** at the end of this file. The retired
+> **Current state: the SDK package, version 0.2.3 (2026-12-15), at pin
+> `7ec3f5b`, with open-gateway persistence.** 0.2.2 was the recut from retired
+> pin `0b14f8a` to `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` with the full
+> scenario re-proven; 0.2.3 adds the persistence slice (open gateways survive
+> a save-quit-relaunch) — see **"Persistence (2026-12-15) — 0.2.3"** at the end
+> of this file. The retired
 > `.hnmod` container is history; read
 > [`## Migration to the SDK format`](#migration-to-the-sdk-format-2026-11-18-sdk-0b14f8a)
 > at the end of this file for the file map, the helper→hook table, this port's own
@@ -127,8 +128,11 @@ not fixes:
 - **No gateway entity.** The gateway is a server-side record: no visible portal,
   no boss bar, no particles, no loop sound. The wave mobs and the rewards are the
   observable behaviour, and they are the slice.
-- **Memory only.** A world reload closes every open gateway (upstream saves the
-  entity). Recorded gap; a persistence file would be the next slice.
+- **Persisted since 0.2.3.** Open gateways are written to the save's
+  `horizon-mod-data/gateways/gateways.txt` on `world_saved` and on world close,
+  and restored on the first tick of the next epoch (see the 0.2.3 section).
+  The RNG state is not persisted (re-seeded from position and summoner, as on
+  open), and `lives` stays uncarried as before.
 - **Attribute modifiers not applied.** The pin has no attribute API, so the
   waves' `+% max health` / armour / attack-damage modifiers, the gear set on the
   "Necrotic Farmer" (`finalize_spawn: false`) and `follow_range_boost` are not
@@ -153,7 +157,7 @@ not fixes:
    `overworldian_nights`, `hellish_fortress`, the endless pair) and their
    recipes.
 2. Attribute/effect/gear modifiers on wave mobs (attribute API), `entity_loot`
-   rewards, failure explosions, lives, persistence.
+   rewards, failure explosions, lives. (Persistence landed in 0.2.3.)
 3. The gateway entity itself: renderer, particles, boss bar, sounds, and a
    visible portal (needs a custom entity type with a tick body, or a display
    entity driven from the record).
@@ -679,5 +683,134 @@ relaunch the same world, then parse `ctl entities` — wave 1's five zombies
 still spawn after the remaining setup ticks with no new pearl click, while a
 fresh world (`ctl state` world differs) holds no gate at all; `SELFTEST=1`
 inverting the relaunch expectation must FAIL EXIT:1.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Persistence (2026-12-15) — 0.2.3
+
+Open gateways now survive a world reload. **0.2.3**, **41,161 B**, sha256
+`89bb14c1102fd8b50bcdaccf27b680d2e95ab807c29ece7faef8f516fd67732f`, pin unchanged
+(`7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins `e59da909…`), built twice
+byte-identical forwarded. Registry verified at the gate via the GitLab API:
+only 0.2.1 listed on main (0.2.2 published via #2230, not duplicated), so
+0.2.3 was unused. Nothing published by this slice.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+### Gate (first, logged in `../_shared/evidence/gateways-persistence/gate.log`)
+
+Upstream form (`Shadows-of-Fire/GatewaysToEternity` @73aa0726, clone re-read for
+cites then deleted): `entity/GatewayEntity.java:392-437` —
+`addAdditionalSaveData` writes `wave`, `gate`, `wave_entities` (UUID list),
+`active`, `ticks_active`, `summoner`, `queued_stacks`, `lives`,
+`nearby_player_timer` to entity NBT; read back with an unbound gate removed,
+and unresolved wave UUIDs (`unresolvedWaveEntities`, lines 81/160/419-422)
+re-resolved as entities load. Pin surfaces, all PRESENT at `7ec3f5b`:
+`hook:world_saved` (write point) + `WorldCloseFinal`; lazy load on the first
+`level_tick_post` of a new epoch (`WorldPhase` has no open-complete phase);
+`ConfigServerHost::world_data_files()` per-save bulk files
+(`horizon-mod-data/<mod id>/`, atomic write); `EntitiesServerHost::entity_by_uuid`
+for re-resolution. No blocked symbol; the port's file carries upstream's field
+set (minus `lives`, still uncarried) plus position/dimension/age, because a
+record is not saved with a chunk the way an entity is.
+
+### Format and rules (pure, in `src/runtime.rs`)
+
+`gateways.txt`: header `gateways-save 1`, one line per unfinished gate (ids,
+dimension, position as hex f64 bits, summoner, age, wave, active, ticks_active,
+nearby_timer, mob UUIDs, queued stacks as `item:count`). Rules, each pinned by
+a test written red first (forwarded EXIT:101, then green): unknown version or
+bad header refuses the whole file; any malformed/partial line refuses the
+whole file (fail closed, never half a gate); an unknown gate id, a wave index
+past the definition, or a queued item the definition never pays skips that
+gate only (upstream's invalid-gate removal); a finished gate never snapshots.
+Glue (`src/support.rs`): snapshot on `world_saved` and on world close; load
+once per epoch into the live list under the new epoch; mob UUIDs are recorded
+at spawn/resolve time in the level tick (at save time no level is in place for
+an entity read — measured in game, see below) and restored mobs re-resolve by
+UUID in their own dimension's tick, pending ones retrying each tick. RNG state
+is re-seeded as on open (recorded deviation; placement only). 35 tests (28
+baseline pins intact + 7 new), clippy/fmt clean.
+
+### Ladder (Tier R; queue-check first: local slots saturated/deep waiting list, no orphan gateways lease)
+
+| Step | Route | Result | Evidence |
+|---|---|---|---|
+| tests red | forwarded | EXIT:101 (persistence API missing) | `../_shared/evidence/gateways-persistence/sdk-test-red.log` |
+| tests | forwarded | 35 passed EXIT:0 (after one decode fix: queued items split at the LAST colon, `minecraft:hay_block:4`) | `sdk-test-final.log` |
+| clippy / fmt | forwarded | clean (one fmt-only rewrite routed through its own fmt step; an early build pair differing only in rustfmt wrapping was discarded and rebuilt from the formatted tree) | `sdk-test-final.log`, `sdk-fmt2.log` |
+| build x2 | forwarded | 41,161 B sha256 `89bb14c1…732f` both, byte-identical | `sdk-buildA.log`, `sdk-buildB-check-fits.log` |
+| check / fits | forwarded | `gateways 0.2.3 (native-mod, format native-1/7ec3f5b…/e59da90…, for 26.3)`; `7ec3f5b made for` (explicit pin, never nightly) | `sdk-buildB-check-fits.log` |
+| verify | local checker | 1/1 EXIT:0 | `sdk-verify2.log` |
+| game build | forwarded failed fresh (EXIT:7 far-side Nightly unsynced) → scoped-local released launcher 0.2.110 | `native-7ec3f5b-270411a3aaad`, Compiling gateways (1 of 1), EXIT:0; no pin-built override needed | `launcher-build-forwarded.log`, `launcher-build-final.log` |
+| e2e default | forwarded attempt EXIT:1 (no far-side game export) → scoped-local, released-launcher game | PASS EXIT:0 incl. persistence + fresh-world legs | `../_shared/evidence/gateways/e2e-default.log` |
+| e2e selftest | scoped-local | FAIL EXIT:1 naming the restored payment | `../_shared/evidence/gateways/e2e-selftest.log` |
+| e2e control | scoped-local, GAME = no-package game | FAIL EXIT:1 Unknown item | `../_shared/evidence/gateways/e2e-control.log` |
+
+### In-game proof (parsed exact, `e2e-default.log`)
+
+Recut legs green in the same run: control `Unknown item 'gateways:gate_pearl'`
+and `Unknown recipe: gateways:emerald_grove`; recipe `Unlocked 1 recipe(s)`;
+pearl count 2 kept (creative); `zombies after 183 ticks: 0`, `222 ticks: 5`;
+unkilled hay `0 -> 0`; wave pay `0 -> 16`, still 16 sixty ticks later; wave 2
+`spiders: 5`; list line names the gateway; command-opened second gateway
+(zombies 5, spiders 5 undisturbed). Persistence: `hay before the save: 16`;
+`ctl save` ok; quit; relaunch the same world (released 0.2.110-built game):
+dimension `minecraft:the_end`, `zombies after relaunch: 5, spiders: 5`, no new
+click; killing the restored wave paid **hay 16 -> 32** exact. Fresh world:
+after 250 ticks `zombies 0, hay 0`. SELFTEST=1 (inverting the relaunch
+payment) failed EXIT:1: `SELFTEST: the restored gateway paid 16 hay blocks
+after relaunch…`. Control-game run failed EXIT:1 at the pearl give.
+
+A first attempt failed for a measured reason, kept in
+`../_shared/evidence/gateways-persistence/` (probe dir): snapshot UUIDs were
+empty because `entity(id).uuid()` resolves nothing outside a level tick, so
+restored active gates completed their waves on the first tick and paid before
+the harness baseline. The fix records UUIDs at spawn/resolve time and baselines
+hay before the save. One attempt, one root cause, assertions unchanged.
+
+### Coverage (delta)
+
+| Family | Status |
+|---|---|
+| open-gateway persistence across save-quit-relaunch (state + wave mobs by UUID) | tested (restored wave pays +16 exact; fresh world holds none) |
+| corrupt / partial / unknown-version save file | tested (unit rules: whole file refused; unknown gate/wave/item skipped) |
+| everything 0.2.2 tested | tested — same run, new bytes, PASS + EXIT:0 |
+| other seven gateways, attribute/gear modifiers, `entity_loot`, failure explosion, lives, gateway entity/renderer, pearl tooltip/size models, JEI/Jade/stats/advancement | not ported — unchanged gaps |
+
+### Changelog (0.2.3)
+
+> **0.2.3 — open gateways persist across a world reload.** Gateways are written
+> to the save (their wave, timers, queued rewards and wave mobs by UUID) when
+> the world saves or closes, and restored on the next open, exactly as
+> upstream's gateway entity saves its state; a corrupt or newer save file
+> restores nothing, and a gate the file cannot name is dropped. Proven in game
+> on the released launcher: save, quit, relaunch the same world with no new
+> click, and the restored gateway's wave pays its reward; a fresh world holds
+> no gateway. The wave machine itself is unchanged.
+
+### Gaps left after this slice
+
+Unchanged except persistence closed above: the other seven gateway definitions
+and their recipes; wave attribute/effect/gear modifiers, `entity_loot`
+rewards, failure explosions and lives (RNG state is re-seeded on restore);
+the gateway entity itself (portal, boss bar, particles, sound); the pearl
+tooltip and size-driven model; JEI/Jade compat, the `gates_defeated`
+statistic and the advancement trigger.
+
+### Next slice
+
+**Carry a second gateway definition (the basic tier).** Gap line: gaps item 1
+(the other seven definitions and their recipes) — the persistence round-trip
+now works for any definition the registry resolves, so a second carried
+definition exercises wave tables beyond emerald_grove's. Concrete assertion:
+craft the second gateway's pearl from its jar recipe (parsed inventory +
+result component), open it in The End, and parse the first wave's spawned
+entity kinds/counts exactly as its jar JSON declares (e.g. `ctl entities`
+counts by type), with the emerald-grove pearl as the differential control and
+`SELFTEST=1` inverting the expected count failing EXIT:1. First step of that
+slice is the gate: read the jar's second definition (basic blaze/slime/
+enderman family) and confirm which of its mechanics (attribute modifiers,
+`entity_loot` rewards) are expressible at this pin before writing rules.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
