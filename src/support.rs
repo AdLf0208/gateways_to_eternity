@@ -19,11 +19,11 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mod_api::{
-    Command, CommandArgument, CommandArgumentValue, Compound, ConfigPath, EntityUuid, Flow, Host,
-    HostSide, HostTransaction, Identifier, InteractionResult, ItemPart, ItemPlace, ItemResource,
-    ItemStack, LevelRef, LevelTickPostEvent, PermissionLevel, Registrar, RemovalReason,
-    RunModCommandEvent, ServerHost, Tag, Text, UseOnEvent, WorldEpoch, WorldLifecycleEvent,
-    WorldPhase,
+    AttributeModifier, AttributeOperation, Command, CommandArgument, CommandArgumentValue,
+    Compound, ConfigPath, EntityUuid, Flow, Host, HostSide, HostTransaction, Identifier,
+    InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack, LevelRef, LevelTickPostEvent,
+    ModifierLifetime, PermissionLevel, Registrar, RemovalReason, RunModCommandEvent, ServerHost,
+    Tag, Text, UseOnEvent, WorldEpoch, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{self, Effect, GATEWAY_KEY, Gate, Probe, Rng, TickView, XorShift};
@@ -107,6 +107,10 @@ struct Live {
     /// save time there is no level in place, so the UUIDs a snapshot carries
     /// (`wave_entities` upstream) must already be recorded here.
     mob_uuids: Vec<(u32, u128)>,
+    /// Temporary loot entities (`Reward.EntityLootReward` rolls) not yet
+    /// dead: a fresh spawn's hurt can be refused (spawn invulnerability), so
+    /// the tick re-hurts them until their death drops have fallen.
+    temp_loot: Vec<u32>,
 }
 
 /// The gateways open in this process. `Hooks` is `Send + Sync` and the record is
@@ -174,8 +178,7 @@ fn save_gates(host: &mut dyn ServerHost) {
             .filter_map(|open| {
                 // Recorded at spawn/resolve time: at save time no level is in
                 // place for an entity read to resolve against.
-                let mut uuids: Vec<u128> =
-                    open.mob_uuids.iter().map(|(_, uuid)| *uuid).collect();
+                let mut uuids: Vec<u128> = open.mob_uuids.iter().map(|(_, uuid)| *uuid).collect();
                 uuids.extend_from_slice(&open.pending);
                 open.gate.snapshot(uuids)
             })
@@ -233,6 +236,7 @@ fn ensure_loaded(host: &dyn ServerHost, epoch: WorldEpoch) {
             rng: XorShift::seeded(seed),
             pending,
             mob_uuids: Vec::new(),
+            temp_loot: Vec::new(),
         });
     }
 }
@@ -402,6 +406,7 @@ fn open_at(
         rng: XorShift::seeded(seed),
         pending: Vec::new(),
         mob_uuids: Vec::new(),
+        temp_loot: Vec::new(),
     });
     Ok(())
 }
@@ -451,6 +456,27 @@ fn tick_level(host: &mut dyn ServerHost, level: LevelRef) {
                     .is_some_and(|pos| distance_sq(pos, gate_pos) <= leash_sq)
             })
         });
+        // Loot temps a refused hurt left alive get hurt again each tick
+        // until their death drops have fallen (measured in game).
+        if !guard[index].temp_loot.is_empty() {
+            let summoner_entity = host
+                .player(guard[index].gate.summoner())
+                .map(|player| player.entity());
+            let mut alive = Vec::new();
+            for id in guard[index].temp_loot.drain(..) {
+                if let Some(victim) = host.entity(id) {
+                    let _ = victim.hurt(
+                        host,
+                        "minecraft:generic_kill",
+                        1_000_000.0,
+                        summoner_entity,
+                        summoner_entity,
+                    );
+                    alive.push(id);
+                }
+            }
+            guard[index].temp_loot = alive;
+        }
         // Restored wave mobs resolve by UUID in the level in place, as
         // upstream re-resolves `unresolvedWaveEntities` when they load.
         if !guard[index].pending.is_empty() {
@@ -540,14 +566,48 @@ fn apply(
             kind,
             name,
             pos: at,
+            modifiers,
         } => match host.summon(dimension, kind, at, name_nbt(name)) {
-            Some(id) => spawned.push(id),
+            Some(id) => {
+                spawned.push(id);
+                apply_modifiers(host, id, &modifiers);
+            }
             None => {
                 if open.gate.spawn_failed() {
                     say(host, summoner, runtime::FailureReason::SpawnFailed.text());
                 }
             }
         },
+        Effect::Loot { entity, rolls } => {
+            // `Reward.EntityLootReward`: a temporary entity hurt-killed
+            // `rolls` times, its drops captured. The pin's typed
+            // `LevelRef::roll_loot` cannot express this table: its context
+            // carries no killer, so a `killed_by_player`-gated pool (the
+            // blaze table's only pool) rolls empty — measured in game. The
+            // faithful route is upstream's own: summon the temp entity and
+            // hurt it dead with the summoner as the causing player, so the
+            // real death drops fall at the gateway. They land at once rather
+            // than dripping from the queue (recorded deviation).
+            let summoner_entity = host.player(summoner).map(|player| player.entity());
+            for _ in 0..rolls {
+                let Some(temp) = host.summon(dimension, entity, pos, Compound::new()) else {
+                    continue;
+                };
+                open.temp_loot.push(temp);
+                if let Some(victim) = host.entity(temp) {
+                    let _ = victim.hurt(
+                        host,
+                        "minecraft:generic_kill",
+                        1_000_000.0,
+                        summoner_entity,
+                        summoner_entity,
+                    );
+                }
+            }
+        }
+        Effect::Experience { xp } => {
+            let _ = level.award_experience(host, pos[0], pos[1], pos[2], xp);
+        }
         Effect::Drop { item, count } => {
             let Some(stack) = item_stack(host, item, count) else {
                 return;
@@ -577,6 +637,56 @@ fn apply(
             }
         }
         Effect::Completed => {}
+    }
+}
+
+/// Apply a wave's attribute modifiers to a freshly spawned mob, permanently
+/// (`Wave`'s `addPermanentModifier`). An attribute no loaded mod registered
+/// (the jar's `apothic_attributes:*` entries) refuses and is skipped; the
+/// modifier id is derived from the attribute so repeats never collide.
+fn apply_modifiers(host: &mut dyn ServerHost, id: u32, modifiers: &[runtime::AttrMod]) {
+    let Some(entity) = host.entity(id) else {
+        return;
+    };
+    let Some(living) = host.living(entity) else {
+        return;
+    };
+    let mut applied = false;
+    for modifier in modifiers {
+        let Ok(mod_id) = Identifier::parse(&format!(
+            "gateways:wave_{}",
+            modifier.attribute.replace([':', '.'], "_")
+        )) else {
+            continue;
+        };
+        let operation = match modifier.operation {
+            runtime::AttrOp::AddValue => AttributeOperation::AddValue,
+            runtime::AttrOp::AddMultipliedBase => AttributeOperation::AddMultipliedBase,
+            runtime::AttrOp::AddMultipliedTotal => AttributeOperation::AddMultipliedTotal,
+        };
+        // 1.21.1 attribute ids lost their `generic.` segment in 26.3
+        // (`minecraft:generic.max_health` is `minecraft:max_health` now);
+        // the jar still writes the old form, so normalize at application.
+        let owned_attribute;
+        let attribute = match modifier.attribute.strip_prefix("minecraft:generic.") {
+            Some(rest) => {
+                owned_attribute = format!("minecraft:{rest}");
+                owned_attribute.as_str()
+            }
+            None => modifier.attribute,
+        };
+        applied |= living.add_attribute_modifier(
+            host,
+            attribute,
+            AttributeModifier::new(mod_id, modifier.value, operation),
+            ModifierLifetime::Permanent,
+        );
+    }
+    // A summoned mob finalizes at its unmodified max health; upstream adds
+    // the modifiers as part of the spawn, so top the mob back up to the
+    // modified maximum.
+    if applied && let Some(max) = living.max_health(host) {
+        let _ = living.set_health(host, max);
     }
 }
 
@@ -689,9 +799,14 @@ fn argument<'a>(arguments: &'a [CommandArgument], name: &str) -> Option<&'a Comm
         .map(|argument| &argument.value)
 }
 
-/// What `/gateways list` prints (`Carried gateways: …`).
+/// What `/gateways list` prints (`Carried gateways: …`): every definition this
+/// port carries, in registry order.
 pub fn list_line() -> String {
-    format!("Carried gateways: {}", runtime::EMERALD_GROVE)
+    format!(
+        "Carried gateways: {}, {}",
+        runtime::EMERALD_GROVE,
+        runtime::BASIC_BLAZE
+    )
 }
 
 /// The summon compound for one wave mob: its name when it has one, else nothing.
@@ -764,6 +879,7 @@ mod tests {
             rng: XorShift::seeded(1),
             pending: Vec::new(),
             mob_uuids: Vec::new(),
+            temp_loot: Vec::new(),
         }
     }
 
@@ -888,7 +1004,11 @@ mod tests {
     fn the_list_line_names_the_carried_gateway() {
         assert_eq!(
             list_line(),
-            format!("Carried gateways: {}", runtime::EMERALD_GROVE)
+            format!(
+                "Carried gateways: {}, {}",
+                runtime::EMERALD_GROVE,
+                runtime::BASIC_BLAZE
+            )
         );
     }
 

@@ -13,8 +13,11 @@
 
 use std::collections::VecDeque;
 
-/// The one gateway this slice carries (`data/gateways/gateways/emerald_grove.json`).
+/// `data/gateways/gateways/emerald_grove.json`.
 pub const EMERALD_GROVE: &str = "gateways:emerald_grove";
+
+/// `data/gateways/gateways/basic/blaze.json`.
+pub const BASIC_BLAZE: &str = "gateways:basic/blaze";
 
 /// `minecraft:custom_data` key on the pearl that names its gateway
 /// (upstream's `gateways:gateway` data component, `GatewayObjects.GATEWAY_COMPONENT`).
@@ -100,7 +103,29 @@ pub struct WaveEntity {
     pub name: Option<&'static str>,
 }
 
-/// One reward (`gate/Reward.java`), limited to the kinds this slice carries.
+/// One attribute operation (`AttributeModifier.Operation` in 26.3 ids).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AttrOp {
+    /// `add_value`.
+    AddValue,
+    /// `add_multiplied_base`.
+    AddMultipliedBase,
+    /// `add_multiplied_total`.
+    AddMultipliedTotal,
+}
+
+/// One wave-level attribute modifier (`Wave.WaveModifier.AttributeModifier`),
+/// applied permanently to every mob the wave spawns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttrMod {
+    /// The attribute id, as the jar declares it (`minecraft:generic.max_health`).
+    pub attribute: &'static str,
+    pub operation: AttrOp,
+    pub value: f64,
+}
+
+/// One reward (`gate/Reward.java`), limited to the kinds the carried
+/// definitions use.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reward {
     /// `gateways:stack` / `gateways:stack_list`: item stacks, split into
@@ -108,6 +133,12 @@ pub enum Reward {
     Stack { item: &'static str, count: u32 },
     /// `gateways:summon`: mobs spawned when the gateway completes.
     Summon { kind: &'static str, count: u32 },
+    /// `gateways:entity_loot`: an entity's loot table rolled `rolls` times
+    /// (`Reward.EntityLootReward`).
+    EntityLoot { entity: &'static str, rolls: u32 },
+    /// `gateways:experience`: `xp` experience at the gateway
+    /// (`Reward.ExperienceReward`; its `orb_size` only sizes the orbs).
+    Experience { xp: u32 },
 }
 
 /// One wave (`gate/Wave.java`).
@@ -115,6 +146,8 @@ pub enum Reward {
 pub struct Wave {
     pub entities: Vec<WaveEntity>,
     pub rewards: Vec<Reward>,
+    /// Wave-level attribute modifiers for every spawned mob.
+    pub modifiers: Vec<AttrMod>,
     /// Ticks the player has to finish the wave before it fails.
     pub max_wave_time: u32,
     /// Ticks between the previous wave's end and this wave's start.
@@ -222,12 +255,17 @@ pub struct TickView<'a> {
 /// What the glue does after a tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// Spawn one mob of a wave at `pos`.
+    /// Spawn one mob of a wave at `pos`, with the wave's attribute modifiers.
     Spawn {
         kind: &'static str,
         name: Option<&'static str>,
         pos: [f64; 3],
+        modifiers: Vec<AttrMod>,
     },
+    /// Roll an entity's loot table `rolls` times and drop what it gives.
+    Loot { entity: &'static str, rolls: u32 },
+    /// Award experience at the gateway.
+    Experience { xp: u32 },
     /// Drop one reward stack from the gateway.
     Drop { item: &'static str, count: u32 },
     /// Summon a completion-reward mob at `pos`.
@@ -448,6 +486,16 @@ impl Gate {
             if self.tracked.is_empty() {
                 // `NormalGatewayEntity.completeWave`.
                 self.queue_wave_rewards();
+                for reward in &self.def.waves[self.wave].rewards {
+                    match reward {
+                        Reward::EntityLoot { entity, rolls } => out.push(Effect::Loot {
+                            entity,
+                            rolls: *rolls,
+                        }),
+                        Reward::Experience { xp } => out.push(Effect::Experience { xp: *xp }),
+                        Reward::Stack { .. } | Reward::Summon { .. } => {}
+                    }
+                }
                 self.active = false;
                 self.ticks_active = 0;
                 self.wave += 1;
@@ -464,6 +512,7 @@ impl Gate {
                         kind: wave_entity.kind,
                         name: wave_entity.name,
                         pos,
+                        modifiers: self.def.waves[self.wave].modifiers.clone(),
                     });
                 }
             }
@@ -471,11 +520,19 @@ impl Gate {
             // `NormalGatewayEntity.completeGateway`.
             self.finished = true;
             for reward in &self.def.rewards {
-                if let Reward::Summon { kind, count } = reward {
-                    for _ in 0..*count {
-                        let pos = self.spawn_position(rng, probe).unwrap_or(self.pos);
-                        out.push(Effect::Summon { kind, pos });
+                match reward {
+                    Reward::Summon { kind, count } => {
+                        for _ in 0..*count {
+                            let pos = self.spawn_position(rng, probe).unwrap_or(self.pos);
+                            out.push(Effect::Summon { kind, pos });
+                        }
                     }
+                    Reward::EntityLoot { entity, rolls } => out.push(Effect::Loot {
+                        entity,
+                        rolls: *rolls,
+                    }),
+                    Reward::Experience { xp } => out.push(Effect::Experience { xp: *xp }),
+                    Reward::Stack { .. } => {}
                 }
             }
             out.push(Effect::Completed);
@@ -826,7 +883,107 @@ pub fn restore_gate(saved: &SavedGate) -> Option<(Gate, Vec<u128>)> {
 pub fn gateway(id: &str) -> Option<Gateway> {
     match id {
         EMERALD_GROVE => Some(emerald_grove()),
+        BASIC_BLAZE => Some(basic_blaze()),
         _ => None,
+    }
+}
+
+/// `data/gateways/gateways/basic/blaze.json`, carried verbatim: five blaze
+/// waves with wave-level attribute modifiers (the `apothic_attributes` one has
+/// no registered attribute at this pin and applies as a no-op in the glue),
+/// `entity_loot` rewards and a 500-xp final wave. No rules or failures are
+/// declared in the jar file, so the defaults stand as for emerald_grove.
+#[must_use]
+pub fn basic_blaze() -> Gateway {
+    fn blaze(count: u32) -> WaveEntity {
+        WaveEntity {
+            kind: "minecraft:blaze",
+            count,
+            name: None,
+        }
+    }
+    fn loot(rolls: u32) -> Reward {
+        Reward::EntityLoot {
+            entity: "minecraft:blaze",
+            rolls,
+        }
+    }
+    fn mods(max_health: f64, armor: f64, attack: f64, kb: f64, speed: f64) -> Vec<AttrMod> {
+        vec![
+            AttrMod {
+                attribute: "minecraft:generic.max_health",
+                operation: AttrOp::AddMultipliedTotal,
+                value: max_health,
+            },
+            AttrMod {
+                attribute: "minecraft:generic.armor",
+                operation: AttrOp::AddValue,
+                value: armor,
+            },
+            AttrMod {
+                attribute: "minecraft:generic.attack_damage",
+                operation: AttrOp::AddMultipliedTotal,
+                value: attack,
+            },
+            AttrMod {
+                attribute: "apothic_attributes:projectile_damage",
+                operation: AttrOp::AddMultipliedTotal,
+                value: attack,
+            },
+            AttrMod {
+                attribute: "minecraft:generic.knockback_resistance",
+                operation: AttrOp::AddValue,
+                value: kb,
+            },
+            AttrMod {
+                attribute: "minecraft:generic.movement_speed",
+                operation: AttrOp::AddMultipliedTotal,
+                value: speed,
+            },
+        ]
+    }
+    Gateway {
+        id: BASIC_BLAZE,
+        size: Size::Small,
+        rules: Rules::default(),
+        waves: vec![
+            Wave {
+                entities: vec![blaze(3)],
+                rewards: vec![loot(10)],
+                modifiers: vec![],
+                max_wave_time: 800,
+                setup_time: 100,
+            },
+            Wave {
+                entities: vec![blaze(4)],
+                rewards: vec![loot(15)],
+                modifiers: mods(0.15, 2.0, 0.15, 0.05, 0.05),
+                max_wave_time: 800,
+                setup_time: 150,
+            },
+            Wave {
+                entities: vec![blaze(5)],
+                rewards: vec![loot(20)],
+                modifiers: mods(0.2, 3.0, 0.2, 0.15, 0.1),
+                max_wave_time: 800,
+                setup_time: 200,
+            },
+            Wave {
+                entities: vec![blaze(6)],
+                rewards: vec![loot(25)],
+                modifiers: mods(0.25, 5.0, 0.3, 0.15, 0.15),
+                max_wave_time: 1000,
+                setup_time: 280,
+            },
+            Wave {
+                entities: vec![blaze(7)],
+                rewards: vec![Reward::Experience { xp: 500 }],
+                modifiers: mods(0.35, 5.0, 0.5, 0.2, 0.15),
+                max_wave_time: 1200,
+                setup_time: 340,
+            },
+        ],
+        rewards: vec![loot(75)],
     }
 }
 
@@ -850,6 +1007,7 @@ pub fn emerald_grove() -> Gateway {
                     item: "minecraft:hay_block",
                     count: 16,
                 }],
+                modifiers: vec![],
                 max_wave_time: 1000,
                 setup_time: 200,
             },
@@ -873,6 +1031,7 @@ pub fn emerald_grove() -> Gateway {
                         count: 16,
                     },
                 ],
+                modifiers: vec![],
                 max_wave_time: 1000,
                 setup_time: 200,
             },
@@ -907,6 +1066,7 @@ pub fn emerald_grove() -> Gateway {
                         count: 32,
                     },
                 ],
+                modifiers: vec![],
                 max_wave_time: 1000,
                 setup_time: 200,
             },
@@ -954,6 +1114,7 @@ pub fn emerald_grove() -> Gateway {
                         count: 16,
                     },
                 ],
+                modifiers: vec![],
                 max_wave_time: 1200,
                 setup_time: 200,
             },
@@ -1168,8 +1329,8 @@ mod tests {
         assert_eq!(def.waves[3].entities[0].name, Some("Necrotic Farmer"));
         assert_eq!(def.rewards.len(), 4, "four animal summons");
         assert!(
-            gateway("gateways:basic/blaze").is_none(),
-            "other gateways are a gap"
+            gateway("gateways:basic/slime").is_none(),
+            "the other basic gateways are a gap"
         );
     }
 
@@ -1598,8 +1759,7 @@ mod tests {
         gate.active = true;
         gate.ticks_active = 37;
         gate.nearby_timer = 123;
-        gate.queued
-            .push_back(("minecraft:hay_block", 4));
+        gate.queued.push_back(("minecraft:hay_block", 4));
         gate.queued.push_back(("minecraft:cactus", 4));
         gate
     }
@@ -1640,7 +1800,8 @@ mod tests {
     #[test]
     fn an_unknown_save_version_is_refused_wholesale() {
         let saved = mid_wave_gate().snapshot([]).expect("snapshots");
-        let text = encode_save(std::slice::from_ref(&saved)).replace("gateways-save 1", "gateways-save 2");
+        let text =
+            encode_save(std::slice::from_ref(&saved)).replace("gateways-save 1", "gateways-save 2");
         assert!(decode_save(&text).is_none(), "version 2 refuses the file");
         assert!(decode_save("not a save file\n").is_none());
         assert!(decode_save("").is_none());
@@ -1675,8 +1836,14 @@ mod tests {
         let decoded = decode_save(&text).expect("the file itself is well-formed");
         assert_eq!(decoded.len(), 3);
         assert!(restore_gate(&decoded[0]).is_none(), "unknown gate skipped");
-        assert!(restore_gate(&decoded[1]).is_none(), "wave past the end skipped");
-        assert!(restore_gate(&decoded[2]).is_some(), "the valid gate restores");
+        assert!(
+            restore_gate(&decoded[1]).is_none(),
+            "wave past the end skipped"
+        );
+        assert!(
+            restore_gate(&decoded[2]).is_some(),
+            "the valid gate restores"
+        );
         saved.wave = 0;
         let _ = saved;
     }
@@ -1686,5 +1853,171 @@ mod tests {
         let mut saved = mid_wave_gate().snapshot([]).expect("snapshots");
         saved.queued = vec![("minecraft:bedrock".to_string(), 4)];
         assert!(restore_gate(&saved).is_none());
+    }
+
+    #[test]
+    fn the_basic_blaze_gateway_is_the_jar_definition() {
+        let def = gateway(BASIC_BLAZE).expect("basic/blaze resolves");
+        assert_eq!(def.id, "gateways:basic/blaze");
+        assert_eq!(def.size, Size::Small);
+        assert_eq!(def.rules, Rules::default(), "the jar declares no rules");
+        assert_eq!(def.waves.len(), 5);
+        let counts: Vec<u32> = def
+            .waves
+            .iter()
+            .map(|wave| wave.entities.iter().map(|e| e.count).sum())
+            .collect();
+        assert_eq!(counts, [3, 4, 5, 6, 7]);
+        assert!(def.waves.iter().all(|wave| {
+            wave.entities
+                .iter()
+                .all(|e| e.kind == "minecraft:blaze" && e.name.is_none())
+        }));
+        let setups: Vec<u32> = def.waves.iter().map(|wave| wave.setup_time).collect();
+        assert_eq!(setups, [100, 150, 200, 280, 340]);
+        let maxes: Vec<u32> = def.waves.iter().map(|wave| wave.max_wave_time).collect();
+        assert_eq!(maxes, [800, 800, 800, 1000, 1200]);
+        assert!(def.waves[0].modifiers.is_empty());
+        assert_eq!(
+            def.waves[0].rewards,
+            [Reward::EntityLoot {
+                entity: "minecraft:blaze",
+                rolls: 10
+            }]
+        );
+        assert_eq!(
+            def.waves[1].modifiers,
+            [
+                AttrMod {
+                    attribute: "minecraft:generic.max_health",
+                    operation: AttrOp::AddMultipliedTotal,
+                    value: 0.15,
+                },
+                AttrMod {
+                    attribute: "minecraft:generic.armor",
+                    operation: AttrOp::AddValue,
+                    value: 2.0,
+                },
+                AttrMod {
+                    attribute: "minecraft:generic.attack_damage",
+                    operation: AttrOp::AddMultipliedTotal,
+                    value: 0.15,
+                },
+                AttrMod {
+                    attribute: "apothic_attributes:projectile_damage",
+                    operation: AttrOp::AddMultipliedTotal,
+                    value: 0.15,
+                },
+                AttrMod {
+                    attribute: "minecraft:generic.knockback_resistance",
+                    operation: AttrOp::AddValue,
+                    value: 0.05,
+                },
+                AttrMod {
+                    attribute: "minecraft:generic.movement_speed",
+                    operation: AttrOp::AddMultipliedTotal,
+                    value: 0.05,
+                },
+            ]
+        );
+        assert_eq!(def.waves[4].rewards, [Reward::Experience { xp: 500 }]);
+        assert_eq!(
+            def.rewards,
+            [Reward::EntityLoot {
+                entity: "minecraft:blaze",
+                rolls: 75
+            }]
+        );
+        assert!(
+            gateway("gateways:basic/slime").is_none(),
+            "slime is a later slice"
+        );
+        assert!(
+            gateway(EMERALD_GROVE).is_some(),
+            "emerald_grove still resolves"
+        );
+    }
+
+    #[test]
+    fn blaze_wave_one_spawns_three_blazes_after_its_setup() {
+        let mut gate = Gate::new(basic_blaze(), "minecraft:the_nether", [0.5, 100.0, 0.5], 7);
+        let mut world = World {
+            alive: Vec::new(),
+            distances: Vec::new(),
+        };
+        let early = run(&mut gate, &mut world, 100, true);
+        assert!(
+            spawns(&early).is_empty(),
+            "wave 1 before its 100-tick setup"
+        );
+        let late = run(&mut gate, &mut world, 1, true);
+        let spawned = spawns(&late);
+        assert_eq!(spawned.len(), 3);
+        assert!(spawned.iter().all(|(kind, _)| *kind == "minecraft:blaze"));
+        for effect in &late {
+            if let Effect::Spawn { modifiers, .. } = effect {
+                assert!(modifiers.is_empty(), "wave 1 declares no modifiers");
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_wave_two_spawns_carry_modifiers_and_wave_one_pays_loot() {
+        let mut gate = Gate::new(basic_blaze(), "minecraft:the_nether", [0.5, 100.0, 0.5], 7);
+        let mut world = World {
+            alive: Vec::new(),
+            distances: Vec::new(),
+        };
+        run(&mut gate, &mut world, 101, true);
+        assert_eq!(gate.tracked().len(), 3);
+        world.alive.clear();
+        let completing = run(&mut gate, &mut world, 1, true);
+        assert!(
+            completing.contains(&Effect::Loot {
+                entity: "minecraft:blaze",
+                rolls: 10,
+            }),
+            "wave 1 completes into ten loot rolls, got {completing:?}"
+        );
+        assert!(gate.queued_items().is_empty(), "loot is not queued stacks");
+        let early = run(&mut gate, &mut world, 150, true);
+        assert!(
+            spawns(&early).is_empty(),
+            "wave 2 before its 150-tick setup"
+        );
+        let late = run(&mut gate, &mut world, 1, true);
+        assert_eq!(spawns(&late).len(), 4);
+        for effect in &late {
+            if let Effect::Spawn { modifiers, .. } = effect {
+                assert_eq!(
+                    modifiers.len(),
+                    6,
+                    "every wave-2 spawn carries the modifiers"
+                );
+                assert!(modifiers.contains(&AttrMod {
+                    attribute: "minecraft:generic.armor",
+                    operation: AttrOp::AddValue,
+                    value: 2.0,
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn a_blaze_gate_persists_like_emerald() {
+        let mut gate = Gate::new(basic_blaze(), "minecraft:the_nether", [1.5, 90.0, -2.5], 42);
+        gate.wave = 2;
+        gate.active = true;
+        gate.ticks_active = 55;
+        let saved = gate
+            .snapshot([301, 302])
+            .expect("an open blaze gate snapshots");
+        assert_eq!(saved.id, BASIC_BLAZE);
+        let text = encode_save(std::slice::from_ref(&saved));
+        let decoded = decode_save(&text).expect("decodes");
+        let (restored, pending) = restore_gate(&decoded[0]).expect("restores");
+        assert_eq!(restored.def().id, BASIC_BLAZE);
+        assert_eq!(restored.def().waves.len(), 5);
+        assert_eq!(pending, [301, 302]);
     }
 }

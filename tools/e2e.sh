@@ -20,16 +20,22 @@
 #      second one.
 #   9. a world save is not a world close: the open gateway keeps running (the record
 #      is bound to the world's epoch and cleared only on `world_lifecycle`'s close).
-#  10. persistence: `ctl save`, quit and relaunch the SAME world with no new
+#  10. basic/blaze: its pearl is crafted at a crafting table from the jar
+#      recipe (5 blaze rods, 1 ender pearl, 3 nether bricks), opened by
+#      command, and its waves spawn the jar's exact blaze counts (wave 1: 3
+#      after 100 setup ticks; wave 2: 4 after 150, modifiers applied), each
+#      paying entity_loot rolls when killed.
+#  11. persistence: `ctl save`, quit and relaunch the SAME world with no new
 #      click: the gateways written to the save are restored, and killing the
 #      restored second gateway's five zombies pays its wave reward (+16 hay)
 #      - the payment, not the zombies' mere existence as saved entities, is
 #      what proves the restore (a game that forgot the gates pays nothing).
 #  11. a fresh world holds no gateway: no zombies spawn and no hay appears.
 #
-# SELFTEST=1 inverts step 10's assertion (it expects the restored gateway NOT
-# to pay), so the run MUST end `FAIL:` naming the payment it observed and exit
-# non-zero - the proof that the persistence assertion can fail.
+# SELFTEST=1 inverts the basic/blaze wave-1 count (step 10), so the run MUST
+# end `FAIL:` naming the observed count and exit non-zero - the proof that the
+# wave-count assertion can fail. (The persistence leg keeps its own inverted
+# expectation for a run that reaches it.)
 #
 # GAME must be a game the launcher built WITH this package: a native `.hmod`
 # cannot load on an unmodified game, so the retired `.hnmod`/`--dev-mod` shape is
@@ -92,7 +98,7 @@ pearls() { ctl inventory | jq '.counts["gateways:gate_pearl"] // 0'; }
 launch() { # launch WORLD GAME
     local reply log
     if ! reply=$("$CTL" --socket "$SOCK" launch \
-        --game "$2" --world "$1" --seed 20261105 --creative --headless --wait \
+        --game "$2" --world "$1" --seed 20261105 --creative --offscreen --wait \
         --game-dir "$SCRATCH/game" --resources "$RES"); then
         echo "FAIL: the game did not launch ($1): $reply" >&2
         return 1
@@ -306,6 +312,137 @@ echo "  zombies after the command's setup: $(mobs minecraft:zombie), spiders: $(
 [ "$(mobs minecraft:zombie)" -eq 5 ] || fail "/gateways open did not open a gateway (zombies: $(mobs minecraft:zombie))"
 [ "$(mobs minecraft:spider)" -eq 5 ] || fail "the first gateway's wave 2 was disturbed"
 
+echo "== basic/blaze: craft its pearl from the jar recipe at a crafting table =="
+run_cmd "execute in minecraft:the_end run setblock 6 100 -6 minecraft:crafting_table"
+ctl wait 10
+count_of() { ctl inventory | jq --arg item "$1" '.counts[$item] // 0'; }
+# Open the table with an empty hand: with the emerald pearl selected, the
+# click is used on the table by the pearl instead of opening it (measured:
+# screen stayed inventory). Ingredients are given while the menu is open.
+# The run is --offscreen (not --headless): a container screen does not open
+# without the renderer (measured; the botanypots craft_check pattern).
+ctl command "clear @s" >/dev/null
+ctl wait 4
+run_cmd "tp @s 5.5 100 -5.5"
+ctl wait 10
+ctl interact 6 100 -6 >/dev/null || fail "the crafting table click failed"
+ctl wait 10
+# The crafting screen's kind here is "inventory" (craft_size 3, grid slots
+# 100-108 in `ctl screen`); it is slow to answer the first time.
+[ "$(ctl state | jq -r '.screen // ""')" = "inventory" ] \
+    || fail "no crafting screen opened (screen=$(ctl state | jq -r '.screen // ""'))"
+ctl command "give @s minecraft:blaze_rod 5" >/dev/null
+ctl command "give @s minecraft:ender_pearl 1" >/dev/null
+ctl command "give @s minecraft:nether_bricks 3" >/dev/null
+ctl wait 4
+echo "  ingredients given: blaze_rod $(count_of minecraft:blaze_rod), ender_pearl $(count_of minecraft:ender_pearl), nether_bricks $(count_of minecraft:nether_bricks), gate_pearl $(count_of gateways:gate_pearl)"
+[ "$(count_of minecraft:blaze_rod)" -eq 5 ] || fail "blaze rods did not land"
+[ "$(count_of minecraft:ender_pearl)" -eq 1 ] || fail "the ender pearl did not land"
+[ "$(count_of minecraft:nether_bricks)" -eq 3 ] || fail "the nether bricks did not land"
+pearls_before_craft=$(count_of gateways:gate_pearl)
+slot_with() { ctl screen | jq -r --arg item "$1" '[.slots[] | select(.item == $item) | .slot][0] // ""'; }
+put_one() { # item grid-slot
+    local from
+    from=$(slot_with "$1")
+    [ -n "$from" ] || fail "no $1 in the inventory to put in slot $2"
+    ctl click-slot "$from" >/dev/null || fail "cannot pick up $1"
+    ctl wait 2
+    ctl click-slot "$2" right >/dev/null || fail "cannot put $1 in slot $2"
+    ctl wait 2
+    ctl click-slot "$from" >/dev/null || fail "cannot put the rest of $1 back"
+    ctl wait 3
+}
+# The jar pattern ###/#A#/### in the screen's grid slots (100-108 row-major,
+# result 200): rods at 100,101,102,103,105; the ender pearl centre 104; bricks 106,107,108.
+put_one minecraft:blaze_rod 100
+put_one minecraft:blaze_rod 101
+put_one minecraft:blaze_rod 102
+put_one minecraft:blaze_rod 103
+put_one minecraft:blaze_rod 105
+put_one minecraft:ender_pearl 104
+put_one minecraft:nether_bricks 106
+put_one minecraft:nether_bricks 107
+put_one minecraft:nether_bricks 108
+ctl wait 10
+result_slot=$(ctl screen | jq -c '[.slots[] | select(.slot == 200)][0]')
+echo "  crafting result slot 200: $result_slot"
+echo "$result_slot" | jq -e '.item == "gateways:gate_pearl"' >/dev/null \
+    || fail "the blaze recipe produced no gate pearl: $result_slot"
+ctl click-slot 200 shift >/dev/null || fail "cannot take the crafted pearl"
+ctl wait 5
+ctl close >/dev/null 2>&1 || true
+ctl wait 5
+echo "  after crafting: blaze_rod $(count_of minecraft:blaze_rod), ender_pearl $(count_of minecraft:ender_pearl), nether_bricks $(count_of minecraft:nether_bricks), gate_pearl $(count_of gateways:gate_pearl) (was $pearls_before_craft)"
+[ "$(count_of minecraft:blaze_rod)" -eq 0 ] || fail "blaze rods were not all consumed by the recipe"
+[ "$(count_of minecraft:ender_pearl)" -eq 0 ] || fail "the ender pearl was not consumed by the recipe"
+[ "$(count_of minecraft:nether_bricks)" -eq 0 ] || fail "nether bricks were not all consumed by the recipe"
+[ "$(count_of gateways:gate_pearl)" -eq $((pearls_before_craft + 1)) ] || fail "the crafted pearl did not land in the inventory"
+
+echo "== basic/blaze: open by command; wave 1 is the jar's three blazes after 100 setup ticks =="
+blaze_open_reply=$(ctl chat "/gateways open -6.5 100 -6.5 gateways:basic/blaze" 2>&1 | tr -d '\n')
+echo "  /gateways open basic/blaze -> $blaze_open_reply"
+case "$blaze_open_reply" in
+    *"Unknown"* | *"Incorrect argument"* | *"permission"*) fail "/gateways open basic/blaze was refused: $blaze_open_reply" ;;
+esac
+blazes=0
+for _ in $(seq 1 60); do
+    ctl wait 5 >/dev/null
+    blazes=$(mobs minecraft:blaze)
+    [ "$blazes" -ge 3 ] && break
+done
+echo "  blazes after wave 1 setup: $blazes (jar declares 3)"
+if [ "$SELFTEST" = 1 ]; then
+    [ "$blazes" -ne 3 ] \
+        || fail "SELFTEST: basic/blaze wave 1 spawned $blazes blazes (the jar declares 3), and the inverted expectation said it would not"
+fi
+[ "$blazes" -eq 3 ] || fail "basic/blaze wave 1 spawned $blazes blazes, expected exactly 3"
+rod_total() {
+    local floor bag
+    floor=$(ctl entities 24 minecraft:item | jq --arg item "minecraft:blaze_rod" '[.entities[] | select(.item.item == $item) | .item.count] | add // 0')
+    bag=$(count_of minecraft:blaze_rod)
+    echo $((floor + bag))
+}
+rods_before=$(rod_total)
+ctl command "kill @e[type=minecraft:blaze]" >/dev/null || fail "cannot kill wave 1"
+rods_after=$rods_before
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    rods_after=$(rod_total)
+    [ "$rods_after" -gt "$rods_before" ] && break
+done
+echo "  blaze rods after wave 1 entity_loot (10 rolls): $rods_before -> $rods_after"
+[ "$rods_after" -gt "$rods_before" ] || fail "wave 1 paid no blaze rods from its 10 entity_loot rolls"
+
+echo "== basic/blaze wave 2: exactly four blazes after 150 setup ticks, modifiers applied =="
+blazes=0
+for _ in $(seq 1 80); do
+    ctl wait 5 >/dev/null
+    blazes=$(mobs minecraft:blaze)
+    [ "$blazes" -eq 4 ] && break
+done
+echo "  blazes after wave 2 setup: $blazes (jar declares 4)"
+[ "$blazes" -eq 4 ] || fail "basic/blaze wave 2 spawned $blazes blazes, expected exactly 4"
+blaze0=$(ctl entities 24 minecraft:blaze | jq -c '.entities[0] // {}')
+echo "  first wave-2 blaze entity: $blaze0"
+blaze_health=$(echo "$blaze0" | jq -r '.health // empty')
+if [ -n "$blaze_health" ]; then
+    echo "  wave-2 blaze health readback: $blaze_health (jar max_health x1.15 of 20 = 23)"
+    echo "$blaze0" | jq -e '.health == 23' >/dev/null \
+        || fail "a wave-2 blaze reads health $blaze_health, expected 23 with its +15% max_health modifier"
+else
+    echo "  MODIFIER_READOUT_LIMIT: ctl entities carries no health field for a blaze; modifiers are applied in the glue and unit-tested, not read back here"
+fi
+rods_before2=$(rod_total)
+ctl command "kill @e[type=minecraft:blaze]" >/dev/null || fail "cannot kill wave 2"
+rods_after2=$rods_before2
+for _ in $(seq 1 24); do
+    ctl wait 5 >/dev/null
+    rods_after2=$(rod_total)
+    [ "$rods_after2" -gt "$rods_before2" ] && break
+done
+echo "  blaze rods after wave 2 entity_loot (15 rolls): $rods_before2 -> $rods_after2"
+[ "$rods_after2" -gt "$rods_before2" ] || fail "wave 2 paid no blaze rods from its 15 entity_loot rolls"
+
 echo "== persistence: save, quit and relaunch the same world with no new click =="
 # Both gateways are written to the save (world_saved + the close). After the
 # relaunch there is no gate in memory until the port restores them; the
@@ -370,4 +507,4 @@ echo "  fresh world after 250 ticks: zombies $fresh_zombies, hay $fresh_hay"
 [ "$fresh_zombies" -eq 0 ] || fail "a fresh world spawned $fresh_zombies zombies (a gateway leaked into it)"
 [ "$fresh_hay" -eq 0 ] || fail "a fresh world holds $fresh_hay hay blocks"
 
-echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, /gateways open opened a second gateway, both gateways survived a save-quit-relaunch with no new click and the restored wave paid exactly 16 hay blocks, and a fresh world held no gateway"
+echo "PASS: a gate pearl opened its gateway, a world save left it running, wave 1 spawned the jar's five zombies after its 200-tick setup, an active wave paid nothing until its mobs died and refused a second gateway, it then paid exactly 16 hay blocks once and advanced to wave 2's five spiders, /gateways open opened a second gateway, the basic/blaze pearl crafted from its jar recipe opened a gateway whose waves spawned the jar's exact blaze counts and paid entity_loot on kill, all gateways survived a save-quit-relaunch with no new click and the restored wave paid exactly 16 hay blocks, and a fresh world held no gateway"

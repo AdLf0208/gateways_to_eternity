@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["###", "#A#", "BBB"],
+  "key": {
+    "#": "#c:rods/blaze",
+    "A": "#c:ender_pearls",
+    "B": "minecraft:nether_bricks"
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:basic/blaze" }
+    }
+  }
+}

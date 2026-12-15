@@ -1,11 +1,11 @@
-# Package receipt — gateways 0.2.3
+# Package receipt — gateways 0.2.4
 
 | field | value |
 |---|---|
-| version | `0.2.3` |
+| version | `0.2.4` |
 | file | `gateways.hmod` |
-| bytes | 41,161 |
-| sha256 | `89bb14c1102fd8b50bcdaccf27b680d2e95ab807c29ece7faef8f516fd67732f` |
+| bytes | 46,596 |
+| sha256 | `96af7b562bb1e97454da05b2e9c83ed230f8055eaf6549ef7575a7927793be51` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |

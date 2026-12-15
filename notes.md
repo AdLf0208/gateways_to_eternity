@@ -1,11 +1,11 @@
 # Gateways to Eternity — port notes
 
-> **Current state: the SDK package, version 0.2.3 (2026-12-15), at pin
-> `7ec3f5b`, with open-gateway persistence.** 0.2.2 was the recut from retired
-> pin `0b14f8a` to `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` with the full
-> scenario re-proven; 0.2.3 adds the persistence slice (open gateways survive
-> a save-quit-relaunch) — see **"Persistence (2026-12-15) — 0.2.3"** at the end
-> of this file. The retired
+> **Current state: the SDK package, version 0.2.4 (2026-12-15), at pin
+> `7ec3f5b`, with persistence and two carried gateways.** 0.2.3 persisted open
+> gateways across a reload; 0.2.4 adds the second definition,
+> `gateways:basic/blaze`, with its recipe, wave modifiers and entity-loot
+> rewards — see **"Second definition: basic/blaze (2026-12-15) — 0.2.4"** at
+> the end of this file. The retired
 > `.hnmod` container is history; read
 > [`## Migration to the SDK format`](#migration-to-the-sdk-format-2026-11-18-sdk-0b14f8a)
 > at the end of this file for the file map, the helper→hook table, this port's own
@@ -812,5 +812,132 @@ counts by type), with the emerald-grove pearl as the differential control and
 slice is the gate: read the jar's second definition (basic blaze/slime/
 enderman family) and confirm which of its mechanics (attribute modifiers,
 `entity_loot` rewards) are expressible at this pin before writing rules.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Second definition: basic/blaze (2026-12-15) — 0.2.4
+
+The second carried gateway is **`gateways:basic/blaze`**, chosen at the gate from the jar
+inventory (not from its name): of the three basic definitions it is the only one whose wave
+entities are all plain `gateways:standard` spawns — basic/slime carries per-entity `nbt` Size and
+`finalize_spawn: false`, basic/enderman's wave 5 is a named NBT mob with a mob-effect modifier.
+**0.2.4**, **46,596 B**, sha256
+`96af7b562bb1e97454da05b2e9c83ed230f8055eaf6549ef7575a7927793be51`, pin unchanged, byte-identical
+×2 forwarded. Registry verified at the gate (only 0.2.1 on main; 0.2.4 unused). Nothing published.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+### Gate (first, `../_shared/evidence/gateways-seconddefinition/gate.log`)
+
+Jar (`GatewaysToEternity-1.21.1-5.1.0.jar`, definitions/recipe JSONs extracted to the gate dir):
+`basic/blaze.json` — type normal, size small, no `rules`/`failures` keys (defaults stand as for
+emerald_grove); waves (setup/max, blazes, wave modifiers, rewards): 1: 100/800, 3, none,
+entity_loot rolls 10. 2: 150/800, 4, max_health ×1.15 total, armor +2, attack ×1.15,
+`apothic_attributes:projectile_damage` ×1.15, knockback +0.05, speed ×1.05; loot 15.
+3: 200/800, 5, ×1.20/+3/×1.20/apothic ×1.20/+0.15/×1.10; loot 20. 4: 280/1000, 6,
+×1.25/+5/×1.30/apothic ×1.30/+0.15/×1.15; loot 25. 5: 340/1200, 7, ×1.35/+5/×1.50/apothic ×1.50
+/+0.20/×1.15; experience 500 (orb_size 25). Completion: entity_loot rolls 75.
+Recipe (`recipe/basic/blaze.json`): gate_recipe pattern ###/#A#/###, `#` = tag `c:rods/blaze`,
+`A` = tag `c:ender_pearls`, `B` = `minecraft:nether_bricks`, result gate pearl for
+`gateways:basic/blaze`.
+Pin surfaces per part: attribute application PRESENT (`LivingRef::add_attribute_modifier`,
+`AttributeModifier::new`, `ModifierLifetime::Permanent`, `LivingHost::living`); entity loot
+PRESENT via the temp-entity route below; experience PRESENT (`LevelRef::award_experience`);
+recipe PRESENT (emerald precedent + carried `c:` tags); definition registration PRESENT
+(`runtime::gateway`). Blocked per part, precisely: `apothic_attributes:projectile_damage` —
+no loaded mod registers that attribute at this pin, so its modifier applies as a refused no-op
+(every `minecraft:` modifier applies); `follow_range_boost` stays unapplied as for emerald_grove.
+
+### What landed
+
+- `runtime::basic_blaze()` in emerald_grove's data form, plus `Wave.modifiers`
+  (`AttrMod`/`AttrOp`), `Reward::EntityLoot`/`Reward::Experience`, and `Effect::Loot`/
+  `Effect::Experience` (stack rewards still queue and drip as before). 39 tests
+  (35 baseline intact + 4 new definition rules; the one baseline pin updated is the old
+  `basic/blaze is a gap` assertion, now slime).
+- Recipe `data/gateways/recipe/basic/blaze.json` (crafting_shaped, result component
+  `gateway: gateways:basic/blaze`) and carried tags `c:rods/blaze`, `c:ender_pearls`.
+- Glue: wave modifiers applied permanently at spawn, with 26.3 attribute-id normalization
+  (`minecraft:generic.X` → `minecraft:X`, the 1.21.1→26.3 rename) and health topped up to the
+  modified maximum (a summon finalizes at the unmodified max first). Entity loot follows
+  upstream's own mechanism (`Reward.java:168-205`): a temporary entity hurt-killed credited to
+  the summoner per roll — the typed `roll_loot` cannot express the blaze table, whose only
+  pool is `killed_by_player`-gated and rolls empty without a killer (measured in game:
+  0 rods in 120 ticks). Temps a refused first hurt leaves alive are re-hurt each tick.
+  Deviation: loot drops land at once at the gateway instead of dripping from the queue.
+- Harness: the run is now `--offscreen` (a crafting screen does not open headless —
+  measured across six probes, kept in the evidence dir; the botanypots craft_check form:
+  no-face interact, screen grid slots 100-108, result 200). The blaze pearl is opened by
+  command as briefed; its result-slot component was parsed exact in the menu.
+
+### Ladder (Tier R forwarded first; released launcher 0.2.110 primary, forwarded build logged EXIT:7)
+
+| Step | Route | Result | Evidence |
+|---|---|---|---|
+| tests red | forwarded | EXIT:101 (definition API missing) | `../_shared/evidence/gateways-seconddefinition/sdk-test-red.log` |
+| tests / clippy / fmt | forwarded | 39 passed; clippy clean; fmt clean (formatted locally after remote pull-back races, then verified forwarded) | `sdk-test-attrfix.log`, `sdk-buildF-check-fits.log` |
+| build x2 | forwarded | 46,596 B sha256 `96af7b56…be51` both, byte-identical | `sdk-buildE.log`, `sdk-buildF-check-fits.log` |
+| check / fits / verify | forwarded / local checker | `gateways 0.2.4 (native-mod, format native-1/7ec3f5b…/e59da90…, for 26.3)`; `7ec3f5b made for`; 1/1 verified | `sdk-buildF-check-fits.log`, `sdk-verify4.log` |
+| game build | forwarded failed fresh EXIT:7 → scoped-local released 0.2.110 | `native-7ec3f5b-a9df859fb739`, Compiling gateways (1 of 1), EXIT:0 | `launcher-build-forwarded.log`, `launcher-build-final3.log` |
+| e2e default | forwarded attempt EXIT:1 logged → scoped-local released game | PASS EXIT:0 with blaze + persistence legs | `../_shared/evidence/gateways/e2e-default.log` |
+| e2e selftest | scoped-local | FAIL EXIT:1 naming observed blaze count 3 | `../_shared/evidence/gateways/e2e-selftest.log` |
+| e2e control | scoped-local, no-package game | FAIL EXIT:1 Unknown item | `../_shared/evidence/gateways/e2e-control.log` |
+
+### In-game proof (parsed exact)
+
+Crafting: result slot 200
+`{"components":"{\"minecraft:custom_data\":{gateway:\"gateways:basic/blaze\"}}","count":1,"item":"gateways:gate_pearl","slot":200}`;
+after crafting `blaze_rod 0, ender_pearl 0, nether_bricks 0, gate_pearl 1` (ingredients consumed
+exact). Open by command ok:true. `blazes after wave 1 setup: 3` (jar: 3);
+entity_loot wave 1 rods `0 -> 7` (10 rolls); `blazes after wave 2 setup: 4` (jar: 4);
+first wave-2 blaze `health 23.0` (jar max_health ×1.15 of 20 — the modifier read back parsed);
+wave-2 rods `7 -> 12` (15 rolls). Emerald + persistence legs green in the same run:
+180t→0 zombies, 220t→5, hay `0 -> 16` still 16 @60t, spiders 5, list names both gateways,
+relaunch hay `12 -> 28` (+16 exact from the pre-save baseline), fresh world zombies 0/hay 0.
+SELFTEST=1 failed EXIT:1: `basic/blaze wave 1 spawned 3 blazes (the jar declares 3)…`.
+Three measured harness/code defects were found and fixed on the way (kept in the evidence dir):
+headless screens never open; `roll_loot` rolls a `killed_by_player` pool empty; a fresh temp's
+first hurt can be refused.
+
+### Coverage (delta)
+
+| Family | Status |
+|---|---|
+| basic/blaze recipe (craft at a table, consume exact, bound pearl) | tested |
+| basic/blaze waves 1-2 kinds/counts/setups exact; wave modifiers (health readback 23.0) | tested |
+| basic/blaze entity_loot waves 1-2 (rolls 10/15 drops on kill) | tested |
+| basic/blaze waves 3-5, experience wave, completion loot 75 | unit-tested definition/rules; not driven in game this slice |
+| `apothic_attributes:projectile_damage` modifier | blocked(apothic_attributes:projectile_damage unregistered at this pin) — refused no-op, others apply |
+| everything 0.2.3 tested (emerald, persistence, fresh world) | tested — same run, PASS + EXIT:0 |
+| basic/slime, basic/enderman, overworldian/hellish/endless defs, failures/explosions, lives, gateway entity/renderer, pearl tooltip/size models | not ported — unchanged gaps |
+
+### Changelog (0.2.4)
+
+> **0.2.4 — a second gateway: basic/blaze.** The blaze gateway joins emerald_grove: its pearl
+> crafts from five blaze rods, an ender pearl and three nether bricks, and opens a five-wave
+> gateway of blazes (3/4/5/6/7) with wave attribute modifiers applied at spawn and entity-loot
+> rewards rolled on each wave's completion — proven in game by crafting the pearl at a table,
+> counting the waves' blazes exactly, and reading a wave-2 blaze's modified health. The apothic
+> projectile-damage modifier has no registered attribute at this pin and is skipped; emerald
+> grove and gateway persistence behave exactly as in 0.2.3.
+
+### Gaps left after this slice
+
+Basic/blaze waves 3-5 and its completion loot (definition carried and unit-pinned, not yet
+driven in game); basic/slime and basic/enderman (per-entity NBT/effects/finalize_spawn);
+overworldian_nights, hellish_fortress, endless/blaze; the apothic modifier above; failure
+explosions and lives; the gateway entity itself; pearl tooltip/size models; JEI/Jade/stats.
+
+### Next slice
+
+**Drive basic/blaze to completion in game (waves 3-5 + experience + completion loot).** Gap
+line: coverage row above (definition carried, waves 3-5 not yet driven). Concrete assertion:
+from the wave-2 kill already proven, continue the same gate: wave 3 spawns exactly 5 blazes
+after its 200-tick setup (`ctl entities` parsed), wave 4 exactly 6 after 280, wave 5 exactly 7
+after 340 with health readback 27.0 (×1.35 of 20), the wave-5 completion awards experience
+(parsed player xp gain ≥ 500 total across orbs picked up), and the completion entity_loot
+(75 rolls) drops blaze rods at the gateway — with `SELFTEST=1` inverting the wave-3 count
+failing EXIT:1 naming the observed count, and a save-relaunch mid-wave-5 proving the blaze
+gate also rides the persistence path.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
