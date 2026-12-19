@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["DED", "GAG", "BBB"],
+  "key": {
+    "D": "minecraft:rotten_flesh",
+    "E": "minecraft:wither_skeleton_skull",
+    "G": "#c:storage_blocks/gold",
+    "A": "minecraft:ender_eye",
+    "B": "#c:rods/blaze"
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:hellish_fortress" }
+    }
+  }
+}

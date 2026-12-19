@@ -22,13 +22,17 @@
 //! | `perform_command` (8) | [`Mod::run_mod_command`] (typed arguments, not a raw line) |
 //! | `commands` (8, the client chat tree) | gone: `register_commands` gives every player's chat box the same completion |
 //! | `register` (none) | [`Mod::register`]: the pearl's Part |
+//! | the pearl's size model (none at 0.1.0; the pin had no mod item property) | [`Mod::register_select_item_model_property`] + [`Mod::item_model_select_property`]: the gateway's `Size` answers `gateways:size`, which the carried item definition selects the small/medium/large model by |
+//! | the pearl's gateway-colour tint (none before 0.2.26) | [`Mod::register_item_tint_sources`] + [`Mod::item_tint_source`]: the gateway's `color` answers `gateways:gateway_color`, which every case's `tints` entry names (upstream `GatewayColorTintSource`) |
 
 pub mod runtime;
 pub mod support;
 
 use mod_api::{
-    self, Flow, Hooks, HostSide, LevelTickPostEvent, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, WorldLifecycleEvent, WorldSavedEvent,
+    self, ClientHost, Flow, Hooks, HostSide, ItemModelSelectPropertyEvent, ItemTintSourceEvent,
+    LevelTickPostEvent, RegisterCommandsEvent, RegisterItemTintSourcesEvent,
+    RegisterSelectItemModelPropertyEvent, Registrar, RegistrationContext, RunModCommandEvent,
+    ServerHost, WorldLifecycleEvent, WorldSavedEvent,
 };
 
 /// The mod keeps no state of its own: the open gateways live in `support`'s list, so
@@ -41,6 +45,49 @@ impl Hooks for Mod {
     /// Attach the pearl's Part: its click is the item's moment, not a global hook.
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         support::declare(r);
+    }
+
+    /// Declare the pearl's model property (`gateways:size`) once at client start,
+    /// before resources load, so the carried item definition's `minecraft:select`
+    /// decodes it as this mod's own instead of a foreign one.
+    fn register_select_item_model_property(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterSelectItemModelPropertyEvent<'_>,
+    ) {
+        event.properties.push(support::SIZE_PROPERTY.to_string());
+    }
+
+    /// Answer the pearl's model property from its gateway's size: the small,
+    /// medium or large pearl model, the large one for an unbound pearl
+    /// (upstream `GatewaySizeProperty`).
+    fn item_model_select_property(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut ItemModelSelectPropertyEvent<'_>,
+    ) {
+        if event.property == support::SIZE_PROPERTY {
+            *event.value = Some(support::pearl_model(event.stack).to_string());
+        }
+    }
+
+    /// Declare the pearl's tint source (`gateways:gateway_color`) once at
+    /// client start, before resources load, so the carried item definition's
+    /// `tints` decode it as this mod's own instead of a foreign one.
+    fn register_item_tint_sources(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterItemTintSourcesEvent<'_>,
+    ) {
+        event.sources.push(support::COLOR_SOURCE.to_string());
+    }
+
+    /// Answer the pearl's tint from its gateway's colour (upstream
+    /// `GatewayColorTintSource.calculate`).
+    fn item_tint_source(&self, _host: &dyn ClientHost, event: &mut ItemTintSourceEvent<'_>) {
+        if event.source == support::COLOR_SOURCE {
+            event.color = support::pearl_tint(event.stack);
+        }
     }
 
     /// `/gateways open <x> <y> <z> <type>` and `/gateways list`, at level 2

@@ -1,0 +1,21 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["DED", "GAG", "BFB"],
+  "key": {
+    "D": "#c:dusts/glowstone",
+    "E": "minecraft:spider_eye",
+    "G": "#c:gunpowders",
+    "A": "minecraft:ender_eye",
+    "B": "#c:bones",
+    "F": "minecraft:rotten_flesh"
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:overworldian_nights" }
+    }
+  }
+}

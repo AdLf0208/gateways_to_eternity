@@ -1,15 +1,13 @@
 id = "gateways"
 name = "Gateways to Eternity"
-version = "0.2.5"
+version = "0.2.26"
 description = """A port of Gateways to Eternity for Horizon: a gate pearl opens a gateway, the gateway runs
-its wave list, and each wave pays out when its mobs die. The slice carries one gateway,
-gateways:emerald_grove, with the jar's full four-wave list, its wave and completion rewards, the
-200-tick no-player grace period, out-of-leash re-placement, reward stacks split into fours that drop
-from the gateway, and the pearl's placement lift; /gateways open and /gateways list stand in for
-upstream's /open_gateway. There is no gateway entity yet, so no portal, boss bar, particles or
-sound; an open gateway does not survive a world reload; wave attribute modifiers, gear sets,
-entity_loot rewards, failure explosions, lives and the other seven gateway definitions are not
-carried."""
+its wave list, and each wave pays out when its mobs die. All seven gateway definitions the jar
+carries are ported with their wave tables, modifiers, loot, experience and completion rewards,
+failure effects, persistence across a world reload, and the pearl's own tooltip (gateway name,
+wave count, penalties, rule changes, rewards, expanded with the modifier keys); the gateway
+itself is drawn as a block display driven from the record (no custom renderer, particles or sound yet).
+/gateways open and /gateways list stand in for upstream's /open_gateway."""
 authors = ["Shadows_of_Fire", "AdLf0208"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's

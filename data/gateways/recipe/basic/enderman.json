@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["APA", "PEP", "APA"],
+  "key": {
+    "A": "#c:gems/amethyst",
+    "P": "#c:ender_pearls",
+    "E": "minecraft:ender_eye"
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:basic/enderman" }
+    }
+  }
+}
