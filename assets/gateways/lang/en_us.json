@@ -42,12 +42,12 @@
     "tooltip.gateways.endless.wave_time": "%s Max Wave Time",
     "tooltip.gateways.endless.setup_time": "%s Setup Time",
 
-    "boss.gateways.wave": "Wave: %d/%d | Time: %s | Enemies: %d",
+    "boss.gateways.wave": "Wave: %s/%s | Time: %s | Enemies: %s",
     "boss.gateways.done": "Gate Completed!",
-    "boss.gateways.starting": "Wave %d starting in %s",
-    "boss.gateways.endless.top": "Wave: %d/%d | Time Remaining: %d",
-    "boss.gateways.endless.bot": "Enemies: %d/%d | Modifiers Active: %d",
-    "boss.gateways.endless.incoming": "Enemies Incoming: %d",
+    "boss.gateways.starting": "Wave %s starting in %s",
+    "boss.gateways.endless.top": "Wave: %s/%s | Time Remaining: %s",
+    "boss.gateways.endless.bot": "Enemies: %s/%s | Modifiers Active: %s",
+    "boss.gateways.endless.incoming": "Enemies Incoming: %s",
 
     "reward.gateways.stack": "%s %s",
     "reward.gateways.entity": "%s %s Loot Rolls",
