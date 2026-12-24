@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["RRR", "MAB", "WWW"],
+  "key": {
+    "R": "#c:dusts/redstone",
+    "M": "minecraft:red_mushroom",
+    "A": "#c:ender_pearls",
+    "B": "minecraft:brown_mushroom",
+    "W": {
+      "type": "neoforge:components",
+      "items": ["minecraft:potion"],
+      "components": {
+        "minecraft:potion_contents": { "potion": "minecraft:water" }
+      }
+    }
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:basic/slime" }
+    }
+  }
+}

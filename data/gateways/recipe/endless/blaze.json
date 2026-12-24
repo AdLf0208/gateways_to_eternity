@@ -1,0 +1,25 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "gateways",
+  "pattern": ["NNN", "#A#", "BBB"],
+  "key": {
+    "N": "#c:gems/emerald",
+    "#": "#c:rods/blaze",
+    "A": {
+      "type": "neoforge:components",
+      "items": ["gateways:gate_pearl"],
+      "components": {
+        "minecraft:custom_data": { "gateway": "gateways:basic/blaze" }
+      }
+    },
+    "B": "minecraft:magma_cream"
+  },
+  "result": {
+    "id": "gateways:gate_pearl",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": { "gateway": "gateways:endless/blaze" }
+    }
+  }
+}
